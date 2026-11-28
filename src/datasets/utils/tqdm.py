@@ -111,10 +111,18 @@ class tqdm(old_tqdm):
 
     def __init__(self, *args, **kwargs):
         if are_progress_bars_disabled():
-            kwargs["disable"] = True
-        elif kwargs.get("disable") is None and os.getenv("TQDM_POSITION") == "-1":
+            if len(args) > 10:
+                # `disable` is tqdm's 11th positional argument.
+                args = (*args[:10], True, *args[11:])
+            else:
+                kwargs["disable"] = True
+        elif os.getenv("TQDM_POSITION") == "-1":
             # Force-enable progress bars in cloud environments when disable=None
-            kwargs["disable"] = False
+            if len(args) > 10:
+                if args[10] is None:
+                    args = (*args[:10], False, *args[11:])
+            elif kwargs.get("disable") is None:
+                kwargs["disable"] = False
         super().__init__(*args, **kwargs)
 
     def __delattr__(self, attr: str) -> None:
