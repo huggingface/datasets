@@ -55,6 +55,15 @@ class IndexableDatasetTest(TestCase):
         scores, examples = dset.get_nearest_examples("vecs", np.ones(5, dtype=np.float32))
         self.assertEqual(examples["filename"][0], "my_name-train_29")
 
+    def test_add_faiss_index_from_external_arrays_length_mismatch(self):
+        dset: Dataset = self._create_dummy_dataset()
+        external_arrays = np.ones((31, 5), dtype=np.float32)
+
+        with pytest.raises(ValueError, match="same number of rows as the Dataset"):
+            dset.add_faiss_index_from_external_arrays(external_arrays, index_name="vecs")
+
+        self.assertFalse(dset.is_index_initialized("vecs"))
+
     def test_serialization(self):
         import faiss
 

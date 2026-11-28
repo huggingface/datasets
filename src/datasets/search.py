@@ -524,6 +524,10 @@ class IndexableMixin:
             train_size (Optional `int`): If the index needs a training step, specifies how many vectors will be used to train the index.
             faiss_verbose (`bool`, defaults to False): Enable the verbosity of the Faiss index.
         """
+        if len(external_arrays) != len(self):
+            raise ValueError(
+                f"External arrays should have the same number of rows as the Dataset, but got {len(external_arrays)} rows for {len(self)} examples."
+            )
         faiss_index = FaissIndex(
             device=device, string_factory=string_factory, metric_type=metric_type, custom_index=custom_index
         )
