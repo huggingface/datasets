@@ -21,3 +21,8 @@ def test_version_equality_and_hash(other, expected_equality):
     assert (version == other) is expected_equality
     assert (version != other) is not expected_equality
     assert (hash(version) == hash(other)) is expected_equality
+
+
+def test_version_rejects_trailing_newline():
+    with pytest.raises(ValueError, match="Invalid version"):
+        Version("1.2.3\n")
