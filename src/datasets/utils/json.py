@@ -125,9 +125,16 @@ def get_json_field_path_from_pyarrow_json_error(
 
 def insert_json_field_path(json_field_paths: list[list[str]], json_field_path: list[str]) -> None:
     # Add to list of json_field_paths and check if other share a common path
+    if any(json_field_path[: len(path)] == path for path in json_field_paths):
+        return
     for i in range(len(json_field_paths)):
         if json_field_paths[i][: len(json_field_path)] == json_field_path:
             json_field_paths[i] = json_field_path
+            json_field_paths[:] = [
+                path
+                for j, path in enumerate(json_field_paths)
+                if j == i or path[: len(json_field_path)] != json_field_path
+            ]
             break
     else:
         json_field_paths.append(json_field_path)
