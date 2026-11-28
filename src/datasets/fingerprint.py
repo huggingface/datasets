@@ -12,6 +12,7 @@ import numpy as np
 import xxhash
 
 from . import config
+from .features import Features
 from .naming import INVALID_WINDOWS_CHARACTERS_IN_PATH
 from .utils._dill import dumps
 from .utils.logging import get_logger
@@ -211,6 +212,8 @@ class Hasher:
 
     @classmethod
     def hash(cls, value: Any) -> str:
+        if isinstance(value, Features):
+            value = value, value.type
         return cls.hash_bytes(dumps(value))
 
     def update(self, value: Any) -> None:
