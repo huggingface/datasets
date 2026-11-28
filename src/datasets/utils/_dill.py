@@ -200,17 +200,17 @@ def _save_torchTensor(pickler, obj):
     import torch  # type: ignore
 
     # `torch.from_numpy` is not picklable in `torch>=1.11.0`
-    def create_torchTensor(np_array, dtype=None):
+    def create_torchTensor(np_array, dtype=None, requires_grad=False):
         tensor = torch.from_numpy(np_array)
         if dtype:
             tensor = tensor.type(dtype)
-        return tensor
+        return tensor.requires_grad_(requires_grad)
 
     log(pickler, f"To: {obj}")
     if obj.dtype == torch.bfloat16:
-        args = (obj.detach().to(torch.float).cpu().numpy(), torch.bfloat16)
+        args = (obj.detach().to(torch.float).cpu().numpy(), torch.bfloat16, obj.requires_grad)
     else:
-        args = (obj.detach().cpu().numpy(),)
+        args = (obj.detach().cpu().numpy(), None, obj.requires_grad)
     pickler.save_reduce(create_torchTensor, args, obj=obj)
     log(pickler, "# To")
 

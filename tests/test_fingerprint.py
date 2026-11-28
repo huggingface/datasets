@@ -336,6 +336,21 @@ class HashingTest(TestCase):
 
     @require_numpy1_on_windows
     @require_torch
+    def test_pickle_torch_tensor_preserves_requires_grad(self):
+        import dill
+        import torch
+
+        from datasets.utils._dill import dumps
+
+        tensor = torch.tensor([1.0], requires_grad=True)
+        restored = dill.loads(dumps(tensor))
+
+        assert restored.requires_grad
+        restored.sum().backward()
+        assert torch.equal(restored.grad, torch.ones_like(restored))
+
+    @require_numpy1_on_windows
+    @require_torch
     def test_hash_torch_generator(self):
         import torch
 
