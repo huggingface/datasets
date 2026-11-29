@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 from fnmatch import fnmatch
+from itertools import islice
 from types import SimpleNamespace
 
 import fsspec
@@ -239,6 +240,27 @@ def test_load_bids_streaming_splits_and_parquet(bids_root, tmp_path):
     raw = load_dataset("parquet", data_files=str(parquet_file), split="train")[0]["biosignal"]
     assert isinstance(raw, mne.io.BaseRaw) and list(raw.annotations.description) == ["ev_rest"]
 
+
+@require_mne_bids
+def test_bids_threaded_stream_respects_disabled_decoding(bids_root):
+    builder = datasets.load_dataset_builder("bids", data_dir=str(bids_root), decode=False, decode_num_threads=2)
+    builder.base_path = "hf://datasets/test/bids"
+
+    row = next(iter(builder.as_streaming_dataset(split="train")))
+    assert row["biosignal"]["bytes"] is None
+    assert row["biosignal"]["path"].endswith(".vhdr")
+    assert row["metadata"]["PowerLineFrequency"] == 50.0
+
+
+@require_mne_bids
+def test_bids_stream_only_reads_sidecars_for_requested_rows(bids_root, tmp_path):
+    root = tmp_path / "bids"
+    shutil.copytree(bids_root, root)
+    next((root / "sub-02").rglob("*_eeg.json")).write_text("invalid JSON")
+
+    ds = load_dataset(str(root), streaming=True, split="train", decode=False)
+    assert [row["task"] for row in islice(ds, 2)] == ["motor", "rest"]
+
     work_root = tmp_path / "bids_copy"
     shutil.copytree(bids_root, work_root)
     sourcedata_dir = work_root / "sourcedata" / "sub-99" / "eeg"
@@ -344,27 +366,63 @@ def test_bids_mri_with_eeg_and_sidecar_inheritance(bids_root, tmp_path):
     "url",
     ["hf://datasets/test/bids@refs%2Fpr%2F1/", "https://huggingface.co/datasets/test/bids/resolve/refs%2Fpr%2F1/"],
 )
-def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url):
+@pytest.mark.parametrize("extension", [".vhdr", ".edf"])
+def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension):
     import huggingface_hub
+    import mne
 
     source = tmp_path / "source"
     shutil.copytree(bids_root, source)
-    recording = "sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.vhdr"
+    recording = f"sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg{extension}"
     header = source / recording
-    # Companion names need not match the header's stem.
-    data = header.with_suffix(".eeg")
-    header.write_text(header.read_text().replace(data.name, "signal.eeg"))
-    data.rename(data.with_name("signal.eeg"))
+    if extension == ".vhdr":
+        # Companion names need not match the header's stem.
+        data = header.with_suffix(".eeg")
+        header.write_text(header.read_text().replace(data.name, "signal.eeg"))
+        data.rename(data.with_name("signal.eeg"))
+    else:
+        mne.io.read_raw_brainvision(header.with_suffix(".vhdr"), verbose="ERROR").export(header, verbose="ERROR")
+        header.with_name("unused.edf").write_bytes(b"unrelated data")
+        scans = header.parents[1] / "sub-01_ses-01_scans.tsv"
+        scans.write_text(scans.read_text().replace(header.with_suffix(".vhdr").name, header.name))
+    (source / "task-rest_eeg.json").write_text('{"PowerLineFrequency": 50}')
+    subject_sidecar = "sub-01/eeg/sub-01_eeg.json"
+    (source / subject_sidecar).parent.mkdir()
+    (source / subject_sidecar).write_text('{"PowerLineFrequency": 50}')
     snapshot = tmp_path / "snapshot"
+    commit = "1" * 40
 
-    def download(repo_id, *, repo_type, revision, allow_patterns, token, endpoint):
-        assert (repo_id, repo_type, revision, token, endpoint) == (
+    def repo_info(self, repo_id, *, repo_type, revision, token):
+        assert (repo_id, repo_type, revision, token or self.token, self.endpoint) == (
             "test/bids",
             "dataset",
             "refs/pr/1",
             "private-token",
             datasets.config.HF_ENDPOINT,
         )
+        return SimpleNamespace(sha=commit)
+
+    def ls(self, path, *, revision):
+        assert revision == commit
+        prefix = "datasets/test/bids"
+        directory = source / path.removeprefix(prefix + "/")
+        return [
+            {
+                "name": f"{prefix}@{commit}/{entry.relative_to(source).as_posix()}",
+                "type": "file" if entry.is_file() else "directory",
+            }
+            for entry in directory.iterdir()
+        ]
+
+    def download(repo_id, *, repo_type, revision, allow_patterns, token, endpoint, local_files_only, max_workers):
+        assert (repo_id, repo_type, revision, token, endpoint) == (
+            "test/bids",
+            "dataset",
+            commit,
+            "private-token",
+            datasets.config.HF_ENDPOINT,
+        )
+        assert max_workers == 1 and not local_files_only
         for path in source.rglob("*"):
             relative = path.relative_to(source)
             if path.is_file() and any(fnmatch(relative.as_posix(), pattern) for pattern in allow_patterns):
@@ -373,11 +431,19 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url):
                 shutil.copyfile(path, target)
         return str(snapshot)
 
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(huggingface_hub.HfApi, "repo_info", repo_info)
+    monkeypatch.setattr(huggingface_hub.HfFileSystem, "ls", ls)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
     raw = Biosignal().decode_example(url + recording, token_per_repo_id={"test/bids": "private-token"})
-    np.testing.assert_allclose(raw.get_data(), 1e-5)
+    np.testing.assert_allclose(raw.get_data(), 1e-5, atol=1e-8)
     assert raw.info["line_freq"] == 50.0 and list(raw.annotations.description) == ["ev_rest"]
-    assert not (snapshot / "sub-02/ses-01/eeg/sub-02_ses-01_task-rest_run-01_eeg.eeg").exists()
+    assert (snapshot / "task-rest_eeg.json").is_file()
+    assert (snapshot / subject_sidecar).is_file()
+    assert not (snapshot / "sub-02").exists()
+    assert not (snapshot / header.relative_to(source).with_name("unused.edf")).exists()
+    if extension == ".edf":
+        assert not list((snapshot / header.relative_to(source).parent).glob("*_task-motor_*"))
     for unsafe in ("../../private.fif", "/private.fif", r"C:\private.fif", "C:private.fif", r"sub-01\..\private.fif"):
         monkeypatch.setattr(
             huggingface_hub, "parse_hf_uri", lambda *args, **kwargs: SimpleNamespace(path_in_repo=unsafe)

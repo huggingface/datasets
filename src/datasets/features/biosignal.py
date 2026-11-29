@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass, field, replace
+from glob import escape
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Union
 
@@ -141,24 +142,71 @@ class Biosignal:
         if bytes_ is None and not is_local_path(path):
             download_config = DownloadConfig(token=_resolve_token(path, token_per_repo_id or {}))
             if path.startswith(("hf://datasets/", config.HF_ENDPOINT + "/datasets/")):
-                from huggingface_hub import parse_hf_uri, snapshot_download
+                from huggingface_hub import HfApi, HfFileSystem, parse_hf_uri, snapshot_download
 
                 resolved = parse_hf_uri(path, endpoint=config.HF_ENDPOINT)
                 recording = PurePosixPath(resolved.path_in_repo)
                 if (
-                    recording.is_absolute()
+                    not recording.parts
+                    or recording.is_absolute()
                     or ".." in recording.parts
                     or "\\" in str(recording)
                     or PureWindowsPath(recording).drive
                 ):
                     raise ValueError("A Hub recording path must stay inside its repository.")
+                revision = resolved.revision
+                entities = {}
+                # EDF and BDF are self-contained. Other formats may have arbitrarily named companions.
+                if recording.suffix.lower() in {".edf", ".bdf"}:
+                    allow_patterns = [escape(str(recording))]
+                    metadata_dirs = list(recording.parents)
+                    if config.MNE_BIDS_AVAILABLE and recording.name.startswith("sub-"):
+                        from mne_bids import get_entities_from_fname
+
+                        entities = {
+                            key: value
+                            for key, value in get_entities_from_fname(recording.name, on_error="ignore").items()
+                            if value is not None
+                        }
+                else:
+                    allow_patterns = [f"{escape(str(recording.parent))}/*" if recording.parent.parts else "*"]
+                    metadata_dirs = list(recording.parents[1:])
+                if not config.HF_HUB_OFFLINE and metadata_dirs:
+                    endpoint, token = config.HF_ENDPOINT, download_config.token
+                    revision = (
+                        HfApi(endpoint=endpoint, token=token)
+                        .resolve_revision(resolved.id, repo_type=resolved.type, revision=revision)
+                        .resolved
+                    )
+                    fs = HfFileSystem(token=token, endpoint=endpoint)
+                    # MNE-BIDS also looks for subject-wide datatype metadata for a session recording.
+                    session_dir = recording.parent.parent
+                    subject_metadata = session_dir.parent / recording.parent.name
+                    for directory in metadata_dirs:
+                        listing = fs.ls(f"datasets/{resolved.id}/{directory.as_posix()}", revision=revision)
+                        for entry in listing:
+                            name = PurePosixPath(entry["name"]).name
+                            if entry["type"] == "file" and name.endswith((".json", ".tsv")):
+                                if entities:
+                                    sidecar = get_entities_from_fname(name, on_error="ignore")
+                                    if any(sidecar.get(key) not in (None, value) for key, value in entities.items()):
+                                        continue
+                                allow_patterns.append(escape(str(directory / name)))
+                            elif (
+                                entry["type"] == "directory"
+                                and session_dir.name.startswith("ses-")
+                                and directory / name == subject_metadata
+                            ):
+                                metadata_dirs.append(subject_metadata)
                 snapshot = snapshot_download(
                     resolved.id,
                     repo_type=resolved.type,
-                    revision=resolved.revision,
-                    allow_patterns=[str(recording.parent / "*"), "*.json", "*.tsv"],
+                    revision=revision,
+                    allow_patterns=allow_patterns,
                     token=download_config.token,
                     endpoint=config.HF_ENDPOINT,
+                    local_files_only=config.HF_HUB_OFFLINE,
+                    max_workers=1,
                 )
                 path = str(Path(snapshot) / recording)
             else:

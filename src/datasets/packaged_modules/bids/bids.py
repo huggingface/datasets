@@ -58,6 +58,9 @@ class BidsConfig(datasets.BuilderConfig):
             and NIfTI (`.nii`, `.nii.gz`).
         decode (`bool`, defaults to `True`):
             Whether to decode the [`Biosignal`] and [`Nifti`] columns.
+        decode_num_threads (`int`, defaults to `0`):
+            Number of workers for decoding recordings while streaming from the Hub. With zero workers,
+            recordings are decoded as they are yielded.
         features ([`Features`], *optional*):
             Explicit features schema override.
 
@@ -78,7 +81,7 @@ class BidsConfig(datasets.BuilderConfig):
     suffixes: Optional[Union[str, list[str]]] = None
     extensions: Optional[Union[str, list[str]]] = None
     decode: bool = True
-    decode_num_threads: int = 4
+    decode_num_threads: int = 0
     features: Optional[datasets.Features] = None
 
 
@@ -100,6 +103,12 @@ class Bids(datasets.ArrowBasedBuilder):
 
     def _info(self):
         return datasets.DatasetInfo(features=self.config.features)
+
+    def _as_streaming_dataset_single(self, splits_generator, decode_num_threads=None):
+        # The shared threaded decoder enables all media columns.
+        if not self.config.decode:
+            decode_num_threads = 0
+        return super()._as_streaming_dataset_single(splits_generator, decode_num_threads)
 
     def _split_generators(self, dl_manager):
         if not datasets.config.MNE_BIDS_AVAILABLE:
@@ -212,10 +221,11 @@ class Bids(datasets.ArrowBasedBuilder):
     def _generate_tables(self, rows: list[dict[str, Any]]) -> Iterator[tuple[Key, pa.Table]]:
         schema = self.info.features.arrow_schema
         sidecar_json = {}
-        for path in dict.fromkeys(path for row in rows for path in row["metadata"]):
-            with open(path, "rb") as f:
-                sidecar_json[path] = json.load(f)
         for i, row in enumerate(rows):
+            for path in row["metadata"]:
+                if path not in sidecar_json:
+                    with open(path, "rb") as f:
+                        sidecar_json[path] = json.load(f)
             # lower-level sidecars override higher ones; BIDS sidecars are JSON objects, but real datasets also ship
             # invalid ones such as `[]`, which are skipped
             objects = [sidecar_json[path] for path in row["metadata"] if isinstance(sidecar_json[path], dict)]
