@@ -1160,7 +1160,7 @@ class xPath(type(Path())):
             globbed_paths = fs.glob(xjoin(main_hop, pattern))
             for globbed_path in globbed_paths:
                 yield type(self)(
-                    "::".join([f"{fs.protocol}://{globbed_path}"] + rest_hops, download_config=self.download_config)
+                    "::".join([f"{fs.protocol}://{globbed_path}"] + rest_hops), download_config=self.download_config
                 )
 
     def rglob(self, pattern, **kwargs):
