@@ -195,7 +195,14 @@ def _is_vlen_dtype(dtype: np.dtype) -> bool:
 def _create_vlen_features(dset) -> Features:
     vlen_dtype = dset.dtype.metadata["vlen"]
     if vlen_dtype in (str, bytes):
-        return Value("string")
+        row_shape = dset.shape[1:]
+        feature = Value("string")
+        if 0 in row_shape:
+            # Keep outer lists around empty axes without creating a zero-sized fixed list.
+            for length in reversed(row_shape):
+                feature = List(feature, length=length or -1)
+            return feature
+        return _create_sized_feature_impl(row_shape, feature)
     inner_feature = _np_to_pa_to_hf_value(vlen_dtype)
     return List(inner_feature)
 
