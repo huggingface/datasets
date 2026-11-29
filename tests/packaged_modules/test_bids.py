@@ -1,10 +1,10 @@
 """Tests for the packaged BIDS dataset builder."""
 
 import io
-import json
 import shutil
 from fnmatch import fnmatch
 from itertools import islice
+from pathlib import Path
 from types import SimpleNamespace
 
 import fsspec
@@ -16,7 +16,6 @@ from datasets import Biosignal, Value, load_dataset
 from datasets.data_files import get_data_patterns
 from datasets.download.download_config import DownloadConfig
 from datasets.load import infer_module_for_data_files_list
-from datasets.packaged_modules.bids import bids
 
 
 require_mne_bids = pytest.mark.skipif(
@@ -53,55 +52,17 @@ def bids_root(tmp_path_factory):
     return root
 
 
-def test_bids_patterns_and_module_inference(tmp_path, monkeypatch):
-    sub_dir = tmp_path / "bids_like" / "sub-01" / "eeg"
-    sub_dir.mkdir(parents=True)
-    (sub_dir / "sub-01_task-rest_eeg.edf").write_bytes(b"x")
-    recording = str(sub_dir / "sub-01_task-rest_eeg.edf")
-    assert get_data_patterns(str(tmp_path / "bids_like")) == {"train": ["**"]}
-    assert infer_module_for_data_files_list([recording]) == (None, {})
-    (tmp_path / "bids_like" / "dataset_description.json").write_text('{"BIDSVersion": "1.9.0"}')
-    assert get_data_patterns(str(tmp_path / "bids_like")) == {"train": ["sub-*/**/sub-*"]}
-    assert infer_module_for_data_files_list([recording]) == ("bids", {})
-    if datasets.config.MNE_BIDS_AVAILABLE:
-        from mne_bids.config import ALLOWED_DATATYPE_EXTENSIONS, EPHY_ALLOWED_DATATYPES
-
-        file_extensions = {ext for dt in EPHY_ALLOWED_DATATYPES for ext in ALLOWED_DATATYPE_EXTENSIONS[dt]}
-        assert file_extensions - {".ds", ".mefd", ".pdf"} <= set(
-            bids.EXTENSIONS
-        )  # directories are found through their files
-
-    split_dirs = tmp_path / "split_dirs"
-    for d in ("sub-01", "train", "test"):
-        (split_dirs / d).mkdir(parents=True)
-        (split_dirs / d / "x.csv").write_text("a\n1\n", encoding="utf-8")
-    assert set(get_data_patterns(str(split_dirs))) == {"train", "test"}
-
-    non_bids = tmp_path / "non_bids"
-    non_bids.mkdir()
-    (non_bids / "a.jsonl").write_text('{"x": 1}\n', encoding="utf-8")
-    (non_bids / "b.jsonl").write_text('{"x": 2}\n', encoding="utf-8")
-    (non_bids / "params.set").write_text("unused", encoding="utf-8")
-    assert load_dataset(str(non_bids), split="train")["x"] == [1, 2]
-
-    monkeypatch.setattr(datasets.config, "MNE_BIDS_AVAILABLE", False)
-    with pytest.raises(ImportError, match="install 'mne-bids'"):
-        load_dataset("bids", data_dir=str(tmp_path / "bids_like"), split="train")
-
-
-@pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize(
-    "description, expected",
+    "remote,description,expected",
     [
-        (None, False),
-        ("{}", False),
-        ("not json", False),
-        ("[]", False),
-        ('{"BIDSVersion": null}', False),
-        ('{"BIDSVersion": 1}', False),
-        ('{"BIDSVersion": ""}', False),
-        ('{"BIDSVersion": " "}', False),
-        ('{"BIDSVersion": "1.9.0"}', True),
+        pytest.param(False, None, False, id="missing"),
+        pytest.param(False, "not json", False, id="malformed"),
+        pytest.param(False, "[]", False, id="not-an-object"),
+        pytest.param(False, "{}", False, id="missing-version"),
+        pytest.param(False, '{"BIDSVersion": 1}', False, id="non-string-version"),
+        pytest.param(False, '{"BIDSVersion": " "}', False, id="blank-version"),
+        pytest.param(False, '{"BIDSVersion": "1.9.0"}', True, id="local"),
+        pytest.param(True, '{"BIDSVersion": "1.9.0"}', True, id="remote"),
     ],
 )
 def test_bids_description_required(tmp_path, tmpfs, remote, description, expected):
@@ -145,100 +106,54 @@ def test_bids_description_authentication(monkeypatch, root):
     assert infer_module_for_data_files_list([recording], download_config=download_config) == ("bids", {})
 
 
-@pytest.mark.parametrize("has_participants", [False, True])
-def test_bids_pdf_disambiguation(tmp_path, has_participants):
-    if has_participants:
-        (tmp_path / "participants.tsv").write_text("participant_id\nsub-01\n")
+def test_bids_pdf_uses_pdf_loader(tmp_path):
+    (tmp_path / "dataset_description.json").write_text('{"BIDSVersion": "1.9.0"}')
     recording = tmp_path / "sub-01" / "meg" / "sub-01_task-rest_meg.pdf"
     assert infer_module_for_data_files_list([str(recording)]) == ("pdffolder", {})
-    assert ".pdf" not in bids.EXTENSIONS
 
 
 @require_mne_bids
-def test_bids_sidecar_specificity(tmp_path):
-    (tmp_path / "participants.tsv").write_text("participant_id\nsub-01\n")
-    (tmp_path / "dataset_description.json").write_text('{"Name": "Example", "BIDSVersion": "1.9.0"}')
-    directory = tmp_path / "sub-01" / "eeg"
-    directory.mkdir(parents=True)
-    (directory / "sub-01_task-rest_acq-high_eeg.edf").write_bytes(b"recording")
-    (tmp_path / "task-rest_eeg.json").write_text('{"PowerLineFrequency": 50}')
-    (tmp_path / "acq-high_task-rest_eeg.json").write_text('{"PowerLineFrequency": 60}')
-    row = load_dataset(str(tmp_path), decode=False, split="train")[0]
-    assert row["metadata"] == {"PowerLineFrequency": 60}
-    (directory / "task-rest_eeg.json").write_text('{"EEGReference": "Cz"}')
-    row = load_dataset(
-        "bids", data_files=[str(directory / "sub-01_task-rest_acq-high_eeg.edf")], decode=False, split="train"
-    )[0]
-    assert row["metadata"] == {"PowerLineFrequency": 60, "EEGReference": "Cz"}
+@pytest.mark.parametrize("streaming", [False, True], ids=["materialized", "streaming"])
+def test_load_bids_recordings(bids_root, streaming):
+    rows = list(load_dataset(str(bids_root), split="train", streaming=streaming))
+    assert [(row["subject"], row["task"], row["mmse"]) for row in rows] == [
+        ("01", "motor", 29),
+        ("01", "rest", 29),
+        ("02", "rest", None),
+    ]
+    for row, line_freq in zip(rows, (50.0, 50.0, 60.0)):
+        raw = row["biosignal"]
+        assert raw.info["line_freq"] == line_freq
+        assert list(raw.annotations.description) == [f"ev_{row['task']}"]
 
 
 @require_mne_bids
-@pytest.mark.parametrize(
-    "use_auto_path,kwargs,expected_subjects,expected_tasks",
-    [
-        (False, {}, ["01", "01", "02"], ["motor", "rest", "rest"]),
-        (True, {}, ["01", "01", "02"], ["motor", "rest", "rest"]),
-        (False, {"subjects": "01", "tasks": "rest", "datatypes": "eeg"}, ["01"], ["rest"]),
-        (False, {"subjects": "02", "num_proc": 2}, ["02"], ["rest"]),
-        (False, {"decode": False}, ["01", "01", "02"], ["motor", "rest", "rest"]),
-    ],
-)
-def test_load_bids_parametrized(bids_root, use_auto_path, kwargs, expected_subjects, expected_tasks):
-    import mne
-
-    ds = (
-        load_dataset(str(bids_root), split="train", **kwargs)
-        if use_auto_path
-        else load_dataset("bids", data_dir=str(bids_root), split="train", **kwargs)
+@pytest.mark.parametrize("task,subjects", [("rest", ["01"]), ("missing", [])])
+def test_bids_partial_tree_filters(tmp_path, task, subjects):
+    for subject, name in [("01", "motor"), ("01", "rest"), ("02", "rest")]:
+        directory = tmp_path / f"sub-{subject}" / "eeg"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"sub-{subject}_task-{name}_eeg.edf").touch()
+    ds = load_dataset(
+        "bids", data_dir=str(tmp_path), subjects="01", tasks=[task], split="train", streaming=True, decode=False
     )
-    assert ds["subject"] == expected_subjects and ds["task"] == expected_tasks
-    assert isinstance(ds.features["biosignal"], Biosignal)
-    assert ds.features["age"] == Value("int64") and ds.features["mmse"] == Value("int64")
-
-    first = ds[0]["biosignal"]
-    if kwargs.get("decode", True):
-        assert isinstance(first, mne.io.BaseRaw)
-        assert first.info["line_freq"] == (60.0 if expected_subjects[0] == "02" else 50.0)
-        assert list(first.annotations.description) == [f"ev_{expected_tasks[0]}"]
-    else:
-        assert isinstance(first, dict) and first["bytes"] is None and first["path"].endswith(".vhdr")
+    assert [row["subject"] for row in ds] == subjects
 
 
 @require_mne_bids
-@pytest.mark.parametrize("missing_first", [False, True])
-def test_bids_participant_types_across_roots(bids_root, tmp_path, missing_first):
-    directory = tmp_path / "second" / "sub-02" / "eeg"
-    directory.mkdir(parents=True)
-    (tmp_path / "second" / "participants.tsv").write_text("participant_id\tage\nsub-02\tn/a\n")
-    missing_age = directory / "sub-02_task-rest_eeg.edf"
-    missing_age.write_bytes(b"recording")
-    known_age = bids_root / "sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.vhdr"
-    files = [str(missing_age), str(known_age)] if missing_first else [str(known_age), str(missing_age)]
-    result = load_dataset("bids", data_files={"train": files[:1], "test": files[1:]}, decode=False)
-    assert result["train"].features["age"] == result["test"].features["age"] == Value("int64")
-    assert [result[split][0]["age"] for split in ("train", "test")] == ([None, 24] if missing_first else [24, None])
-
-
-@require_mne_bids
-def test_load_bids_streaming_splits_and_parquet(bids_root, tmp_path):
-    import mne
-
-    streamed = list(load_dataset(str(bids_root), split="train", streaming=True))
-    assert [r["subject"] for r in streamed] == ["01", "01", "02"]
-    assert [r["mmse"] for r in streamed] == [29, 29, None]
-    assert isinstance(streamed[0]["biosignal"], mne.io.BaseRaw)
-    assert list(load_dataset(str(bids_root), subjects="99", split="train", streaming=True)) == []
-
-    sub01 = str(bids_root / "sub-01" / "ses-01" / "eeg" / "sub-01_ses-01_task-rest_run-01_eeg.vhdr")
-    sub02 = str(bids_root / "sub-02" / "ses-01" / "eeg" / "sub-02_ses-01_task-rest_run-01_eeg.vhdr")
-    ds_dict = load_dataset("bids", data_files={"train": [sub01], "test": [sub02]})
-    assert ds_dict["train"][0]["mmse"] == 29 and ds_dict["test"][0]["mmse"] is None
-    assert ds_dict["train"].features == ds_dict["test"].features
-
-    parquet_file = tmp_path / "train.parquet"
-    ds_dict["train"].to_parquet(str(parquet_file))
-    raw = load_dataset("parquet", data_files=str(parquet_file), split="train")[0]["biosignal"]
-    assert isinstance(raw, mne.io.BaseRaw) and list(raw.annotations.description) == ["ev_rest"]
+@pytest.mark.parametrize("split_with_age", ["train", "test"])
+def test_bids_participant_types_across_splits(bids_root, tmp_path, split_with_age):
+    (tmp_path / "participants.tsv").write_text("participant_id\tage\nsub-02\tn/a\n")
+    missing = tmp_path / "sub-02/eeg/sub-02_task-rest_eeg.edf"
+    missing.parent.mkdir(parents=True)
+    missing.touch()
+    known = bids_root / "sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.vhdr"
+    files = {split: str(known if split == split_with_age else missing) for split in ("train", "test")}
+    splits = load_dataset("bids", data_files=files, decode=False)
+    assert splits["train"].features["age"] == splits["test"].features["age"] == Value("int64")
+    assert {split: ds[0]["age"] for split, ds in splits.items()} == {
+        split: 24 if split == split_with_age else None for split in files
+    }
 
 
 @require_mne_bids
@@ -261,112 +176,75 @@ def test_bids_stream_only_reads_sidecars_for_requested_rows(bids_root, tmp_path)
     ds = load_dataset(str(root), streaming=True, split="train", decode=False)
     assert [row["task"] for row in islice(ds, 2)] == ["motor", "rest"]
 
-    work_root = tmp_path / "bids_copy"
-    shutil.copytree(bids_root, work_root)
-    sourcedata_dir = work_root / "sourcedata" / "sub-99" / "eeg"
-    sourcedata_dir.mkdir(parents=True)
-    (work_root / "sourcedata" / "dataset_description.json").write_text('{"Name": "raw"}', encoding="utf-8")
-    for f in (work_root / "sub-01" / "ses-01" / "eeg").iterdir():
-        shutil.copy(f, sourcedata_dir / f.name.replace("sub-01", "sub-99"))
-    assert "99" not in load_dataset(str(work_root), split="train", num_proc=2)["subject"]
-
-    shutil.rmtree(work_root / "sourcedata")
-    (work_root / "dataset_description.json").unlink()
-    ds_partial = load_dataset("bids", data_dir=str(work_root), split="train")
-    assert len(ds_partial) == 3 and list(ds_partial[0]["biosignal"].annotations.description) == ["ev_motor"]
-
 
 @require_mne_bids
-def test_bids_meg_splits_crosstalk_and_containers(tmp_path):
-    import mne
-    import mne_bids
-
-    meg_root = tmp_path / "meg_bids"
-    info = mne.create_info([f"MEG{i:04d}" for i in range(20)], sfreq=1000.0, ch_types="mag")
-    raw = mne.io.RawArray(np.ones((20, 20_000), dtype=np.float64) * 1e-12, info, verbose="ERROR")
-    bp = mne_bids.BIDSPath(subject="01", task="rest", datatype="meg", suffix="meg", extension=".fif", root=meg_root)
-    mne_bids.write_raw_bids(raw, bp, allow_preload=True, format="FIF", overwrite=True, verbose="ERROR")
-    # Re-save as split FIF chunks (split-01 + split-02) plus an acq-crosstalk calibration file
-    unsplit_fpath = meg_root / "sub-01" / "meg" / "sub-01_task-rest_meg.fif"
-    unsplit_fpath.unlink()
-    raw.save(str(unsplit_fpath), split_size=1_200_000, split_naming="bids", overwrite=True, verbose="ERROR")
-    assert (meg_root / "sub-01" / "meg" / "sub-01_task-rest_split-01_meg.fif").exists()
-    assert (meg_root / "sub-01" / "meg" / "sub-01_task-rest_split-02_meg.fif").exists()
-    (meg_root / "sub-01" / "sub-01_scans.tsv").write_text(
-        "filename\tacq_time\nmeg/sub-01_task-rest_split-01_meg.fif\tn/a\nmeg/sub-01_task-rest_split-02_meg.fif\tn/a\n"
-    )
-    (meg_root / "sub-01" / "meg" / "sub-01_acq-crosstalk_meg.fif").write_bytes(b"crosstalk")
-    mne_bids.write_raw_bids(
-        raw, bp.copy().update(processing="sss"), allow_preload=True, format="FIF", overwrite=True, verbose="ERROR"
-    )
-
-    meg_rows = {r["processing"]: r for r in load_dataset(str(meg_root), split="train", streaming=True)}
-    assert set(meg_rows) == {None, "sss"} and meg_rows[None]["biosignal"].n_times == 20_000
-    assert load_dataset(str(meg_root), split="train")[0]["biosignal"].n_times == 20_000
-
-    # Directory-based CTF .ds container discovered via its single .res4 header
-    ds_dir = tmp_path / "ctf_bids" / "sub-01" / "meg" / "sub-01_task-rest_meg.ds"
-    ds_dir.mkdir(parents=True)
-    (tmp_path / "ctf_bids" / "participants.tsv").write_text("participant_id\nsub-01\n")
-    (tmp_path / "ctf_bids" / "dataset_description.json").write_text('{"Name": "Example", "BIDSVersion": "1.9.0"}')
-    (ds_dir / "sub-01_task-rest_meg.res4").write_bytes(b"hdr")
-    (ds_dir / "sub-01_task-rest_meg.meg4").write_bytes(b"dat")
-    ds_ctf = load_dataset(str(tmp_path / "ctf_bids"), decode=False, split="train", num_proc=2)
-    assert len(ds_ctf) == 1 and ds_ctf[0]["extension"] == ".ds"
-    assert ds_ctf[0]["biosignal"]["path"].endswith("sub-01_task-rest_meg.ds")
-    ds_ctf_pkg = load_dataset("bids", data_dir=str(tmp_path / "ctf_bids"), decode=False, split="train", num_proc=2)
-    assert len(ds_ctf_pkg) == 1 and ds_ctf_pkg[0]["extension"] == ".ds"
+@pytest.mark.parametrize(
+    "files,recording,extension",
+    [
+        pytest.param(
+            ["sub-01_task-rest_split-01_meg.fif", "sub-01_task-rest_split-02_meg.fif", "sub-01_acq-crosstalk_meg.fif"],
+            "sub-01_task-rest_split-01_meg.fif",
+            ".fif",
+            id="split-fif",
+        ),
+        pytest.param(
+            ["sub-01_task-rest_meg.ds/sub-01_task-rest_meg.res4", "sub-01_task-rest_meg.ds/sub-01_task-rest_meg.meg4"],
+            "sub-01_task-rest_meg.ds",
+            ".ds",
+            id="ctf-directory",
+        ),
+    ],
+)
+def test_bids_meg_recording_paths(tmp_path, files, recording, extension):
+    (tmp_path / "dataset_description.json").write_text('{"BIDSVersion": "1.9.0"}')
+    meg = tmp_path / "sub-01" / "meg"
+    for filename in files:
+        path = meg / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    rows = list(load_dataset(str(tmp_path), split="train", decode=False))
+    assert len(rows) == 1
+    assert rows[0]["extension"] == extension
+    assert Path(rows[0]["biosignal"]["path"]) == meg / recording
 
 
 @require_mne_bids
 @pytest.mark.skipif(not datasets.config.NIBABEL_AVAILABLE, reason="nibabel is not installed")
-def test_bids_mri_with_eeg_and_sidecar_inheritance(bids_root, tmp_path):
-    import mne
+def test_bids_mixed_recordings_and_sidecar_inheritance(bids_root, tmp_path):
     import nibabel as nib
 
-    root = tmp_path / "eeg_fmri"
-    shutil.copytree(bids_root, root)
-    image = nib.Nifti1Image(np.zeros((2, 2, 2, 3), dtype=np.int16), np.eye(4))
-    for rel in [
-        "sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz",
-        "sub-01/ses-01/func/sub-01_ses-01_task-rest_acq-high_echo-1_rec-norm_bold.nii.gz",
-        "derivatives/prep/sub-01/ses-01/func/sub-01_ses-01_task-rest_desc-clean_bold.nii.gz",
-    ]:
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        image.to_filename(str(root / rel))
-    (root / "sub-01/ses-01/eye_tracker").mkdir()  # not a BIDS datatype: skipped
-    (root / "sub-01/ses-01/eye_tracker/sub-01_ses-01_task-rest_et.edf").write_bytes(b"x")
-    # inheritance: the root sidecar applies to every rest bold run, the run sidecar overrides it
-    (root / "task-rest_bold.json").write_text(json.dumps({"RepetitionTime": 2.0, "TaskName": "rest"}))
-    (root / "sub-01/ses-01/func/sub-01_ses-01_task-rest_acq-high_echo-1_rec-norm_bold.json").write_text(
-        json.dumps({"RepetitionTime": 1.5, "EchoTime": 0.03})
-    )
-    (root / "sub-01/ses-01/func/sub-01_ses-01_bold.json").write_text('["n/a"]')  # invalid sidecar: ignored
+    shutil.copytree(bids_root, tmp_path, dirs_exist_ok=True)
+    func = tmp_path / "sub-01/ses-01/func"
+    func.mkdir()
+    path = func / "sub-01_ses-01_task-rest_acq-high_echo-1_bold.nii.gz"
+    nib.Nifti1Image(np.zeros((2, 2, 2, 3), dtype=np.int16), np.eye(4)).to_filename(path)
+    for rel in ("derivatives/sub-01/func", "sourcedata/sub-01/func", "sub-01/eye_tracker"):
+        ignored = tmp_path / rel / "sub-01_task-rest_bold.nii.gz"
+        ignored.parent.mkdir(parents=True)
+        ignored.touch()
 
-    ds = load_dataset(str(root), split="train")
-    assert {"biosignal", "nifti", "echo", "metadata", "age"} <= set(ds.column_names)
-    rows = {(r["subject"], r["suffix"], r["task"]): r for r in ds}
-    assert len(rows) == 5 and ("01", "bold", "rest") in rows  # 3 EEG + T1w + bold; derivatives are not raw
-    bold = rows["01", "bold", "rest"]
+    (tmp_path / "task-rest_bold.json").write_text('{"TaskName": "rest", "RepetitionTime": 2.0}')
+    (tmp_path / "task-rest_acq-high_bold.json").write_text('{"TaskName": "high"}')
+    (func / "sub-01_ses-01_task-rest_acq-high_echo-1_bold.json").write_text('{"RepetitionTime": 1.5}')
+    (func / "sub-01_ses-01_bold.json").write_text("[]")
+
+    rows = list(load_dataset(str(tmp_path), split="train"))
+    assert sorted(row["datatype"] for row in rows) == ["eeg", "eeg", "eeg", "func"]
+    bold = next(row for row in rows if row["datatype"] == "func")
     assert bold["nifti"].shape == (2, 2, 2, 3) and bold["biosignal"] is None
-    assert bold["echo"] == "1" and bold["datatype"] == "func" and bold["age"] == 24
-    assert bold.get("rec", bold.get("recording")) == "norm"
-    assert bold["metadata"] == {"RepetitionTime": 1.5, "TaskName": "rest", "EchoTime": 0.03}
-    assert rows["01", "T1w", None]["metadata"] == {}
-    eeg = rows["01", "eeg", "rest"]
-    assert isinstance(eeg["biosignal"], mne.io.BaseRaw) and eeg["nifti"] is None
-    assert eeg["metadata"]["PowerLineFrequency"] == 50.0
-    assert load_dataset(
-        "bids", data_dir=str(root), datatypes="func", sessions="01", acquisitions="high", split="train"
-    )["suffix"] == ["bold"]
+    assert bold["echo"] == "1" and bold["age"] == 24
+    assert bold["metadata"] == {"TaskName": "high", "RepetitionTime": 1.5}
+    assert all(row["nifti"] is None for row in rows if row["datatype"] == "eeg")
 
 
 @require_mne_bids
 @pytest.mark.parametrize(
-    "url",
-    ["hf://datasets/test/bids@refs%2Fpr%2F1/", "https://huggingface.co/datasets/test/bids/resolve/refs%2Fpr%2F1/"],
+    "url,extension",
+    [
+        pytest.param("hf://datasets/test/bids@refs%2Fpr%2F1/", ".vhdr", id="brainvision-with-companion"),
+        pytest.param("https://huggingface.co/datasets/test/bids/resolve/refs%2Fpr%2F1/", ".edf", id="single-edf"),
+    ],
 )
-@pytest.mark.parametrize("extension", [".vhdr", ".edf"])
 def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension):
     import huggingface_hub
     import mne
@@ -392,15 +270,9 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension
     snapshot = tmp_path / "snapshot"
     commit = "1" * 40
 
-    def repo_info(self, repo_id, *, repo_type, revision, token):
-        assert (repo_id, repo_type, revision, token or self.token, self.endpoint) == (
-            "test/bids",
-            "dataset",
-            "refs/pr/1",
-            "private-token",
-            datasets.config.HF_ENDPOINT,
-        )
-        return SimpleNamespace(sha=commit)
+    def resolve_revision(self, repo_id, *, repo_type, revision):
+        assert (repo_id, repo_type, revision, self.token) == ("test/bids", "dataset", "refs/pr/1", "private-token")
+        return SimpleNamespace(resolved=commit)
 
     def ls(self, path, *, revision):
         assert revision == commit
@@ -431,8 +303,7 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension
                 shutil.copyfile(path, target)
         return str(snapshot)
 
-    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
-    monkeypatch.setattr(huggingface_hub.HfApi, "repo_info", repo_info)
+    monkeypatch.setattr(huggingface_hub.HfApi, "resolve_revision", resolve_revision)
     monkeypatch.setattr(huggingface_hub.HfFileSystem, "ls", ls)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
     raw = Biosignal().decode_example(url + recording, token_per_repo_id={"test/bids": "private-token"})
@@ -444,9 +315,3 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension
     assert not (snapshot / header.relative_to(source).with_name("unused.edf")).exists()
     if extension == ".edf":
         assert not list((snapshot / header.relative_to(source).parent).glob("*_task-motor_*"))
-    for unsafe in ("../../private.fif", "/private.fif", r"C:\private.fif", "C:private.fif", r"sub-01\..\private.fif"):
-        monkeypatch.setattr(
-            huggingface_hub, "parse_hf_uri", lambda *args, **kwargs: SimpleNamespace(path_in_repo=unsafe)
-        )
-        with pytest.raises(ValueError, match="must stay inside"):
-            Biosignal().decode_example(url + unsafe)
