@@ -1065,6 +1065,20 @@ def test_require_decoding_with_list_types(feature):
     assert require_decoding(feature)
 
 
+@pytest.mark.parametrize(
+    "feature",
+    [
+        Features({"nested": Audio(decode=False)}),
+        {"nested": Audio(decode=False)},
+        List(Audio(decode=False)),
+        LargeList(Audio(decode=False)),
+    ],
+)
+def test_require_decoding_ignores_decode_attribute_in_nested_features(feature):
+    assert require_decoding(feature) is False
+    assert require_decoding(feature, ignore_decode_attribute=True) is True
+
+
 @pytest.mark.parametrize("feature", [LargeList(Audio()), List(Audio())])
 def test_require_storage_cast_with_list_types(feature):
     assert require_storage_cast(feature)
