@@ -83,6 +83,18 @@ def test_patch_submodule_builtin():
     assert _test_patching.open is open
 
 
+def test_patch_submodule_builtin_nested():
+    outer_mock = "__test_patch_submodule_builtin_outer_mock__"
+    inner_mock = "__test_patch_submodule_builtin_inner_mock__"
+
+    with patch_submodule(_test_patching, "open", outer_mock):
+        with patch_submodule(_test_patching, "open", inner_mock):
+            assert _test_patching.open is inner_mock
+        assert _test_patching.open is outer_mock
+
+    assert _test_patching.open is open
+
+
 def test_patch_submodule_missing():
     # pandas.read_csv is not present in _test_patching
     mock = "__test_patch_submodule_missing_mock__"
