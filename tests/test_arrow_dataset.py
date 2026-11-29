@@ -4839,6 +4839,23 @@ def test_dataset_estimate_nbytes_counts_external_files(feature_cls, tmp_path):
     assert ds._estimate_nbytes() > 0.9 * 10 * 100_000
 
 
+@pytest.mark.parametrize(
+    "feature, items_per_row",
+    [
+        (List(Image()), 1),
+        (LargeList(Image()), 1),
+        (List(Image(), length=2), 2),
+    ],
+)
+def test_dataset_estimate_nbytes_counts_external_files_in_lists(feature, items_per_row, tmp_path):
+    path = tmp_path / "file.bin"
+    path.write_bytes(b"0" * 100_000)
+    row = [{"bytes": None, "path": str(path)}] * items_per_row
+    ds = Dataset.from_dict({"x": [row] * 10}, features=Features({"x": feature}))
+    assert ds._estimate_nbytes() > 0.9 * 10 * items_per_row * 100_000
+    assert ds.select([0])._estimate_nbytes() < 2 * items_per_row * 100_000
+
+
 def test_dataset_estimate_nbytes(image_file):
     ds = Dataset.from_dict({"a": ["0" * 100] * 100})
     assert 0.9 * ds._estimate_nbytes() < 100 * 100, "must be smaller than full dataset size"

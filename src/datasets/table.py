@@ -2464,7 +2464,11 @@ def table_visitor(table: pa.Table, function: Callable[[pa.Array], None]):
             if pa.types.is_struct(array.type) and not hasattr(feature, "cast_storage"):
                 for name, subfeature in feature.items():
                     _visit(array.field(name), subfeature)
-            elif pa.types.is_list(array.type):
+            elif (
+                pa.types.is_list(array.type)
+                or pa.types.is_large_list(array.type)
+                or pa.types.is_fixed_size_list(array.type)
+            ):
                 if isinstance(feature, (LargeList, List)):
                     _visit(array.flatten(), feature.feature)
 

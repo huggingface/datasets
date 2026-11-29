@@ -30,6 +30,7 @@ from datasets.table import (
     inject_arrow_table_documentation,
     table_cast,
     table_iter,
+    table_visitor,
 )
 
 from .utils import assert_arrow_memory_doesnt_increase, assert_arrow_memory_increases, slow
@@ -1476,3 +1477,23 @@ def test_cast_table_to_schema_with_missing_fields():
     cast_table = cast_table_to_schema(table, schema)
     assert cast_table.schema == pa.schema({"age": pa.int32(), "name": pa.string()})
     assert cast_table.to_pydict() == {"age": [25, 63], "name": [None, None]}
+
+
+@pytest.mark.parametrize(
+    "feature, values, expected_sliced_leaves",
+    [
+        (List(Value("int64")), [[1, 2], None, [3]], [3]),
+        (LargeList(Value("int64")), [[1, 2], None, [3]], [3]),
+        (List(Value("int64"), length=2), [[1, 2], None, [3, 4]], [3, 4]),
+    ],
+)
+def test_table_visitor_visits_list_types(feature, values, expected_sliced_leaves):
+    features = Features({"x": feature})
+    table = pa.Table.from_pydict({"x": values}, schema=features.arrow_schema).slice(1, 2)
+    visited = []
+
+    def visitor(array, visited_feature):
+        visited.append((visited_feature, array.to_pylist()))
+
+    table_visitor(table, visitor)
+    assert visited[-1] == (Value("int64"), expected_sliced_leaves)
