@@ -1,5 +1,9 @@
 import json
+import sys
 
+import pytest
+
+from datasets import load_dataset
 from datasets.packaged_modules.eval.eval import Eval
 
 
@@ -33,3 +37,21 @@ def test_iter_samples_with_digit_ids_int_rejects(tmp_path):
     sample_files = write_samples(tmp_path, ["12³", "10", "2"])
     samples = list(Eval()._iter_samples_from_log_files(sample_files))
     assert [sample["id"] for sample in samples] == ["2", "10", "12³"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_load_zstd_compressed_log(tmp_path, streaming):
+    # inspect_ai writes .eval logs with zstd compression by default
+    if sys.version_info >= (3, 14):
+        import zipfile
+    else:
+        zipfile = pytest.importorskip("backports.zstd.zipfile")
+    log_file = tmp_path / "log.eval"
+    with zipfile.ZipFile(log_file, "w", compression=zipfile.ZIP_ZSTANDARD) as z:
+        z.writestr("header.json", "{}")
+        for sample_id in [2, 1]:
+            z.writestr(f"samples/{sample_id}_epoch_1.json", json.dumps({"id": sample_id, "epoch": 1}))
+    dataset = load_dataset(
+        "eval", data_files=str(log_file), split="train", streaming=streaming, cache_dir=str(tmp_path / "cache")
+    )
+    assert [sample["id"] for sample in dataset] == [1, 2]
