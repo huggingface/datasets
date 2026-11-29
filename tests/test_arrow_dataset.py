@@ -3647,6 +3647,27 @@ class MiscellaneousDatasetTest(TestCase):
         assert list(df["col"][0]) == [{"a": 1}]
         assert list(df["col"][1]) == [{"b": 2}]
 
+    def test_bulk_exports_keep_raw_json_when_decode_is_disabled(self):
+        # Json(decode=False) must keep raw JSON strings in bulk exports, just like
+        # __getitem__ and with_format("pandas") do (see Audio/Image/Mesh decode=False).
+        test_dataset = Dataset.from_dict({"col": [{"a": 1}, {"b": 2}]}, features=Features({"col": Json(decode=False)}))
+        assert test_dataset[0]["col"] == '{"a":1}'
+        assert test_dataset.to_list() == [{"col": '{"a":1}'}, {"col": '{"b":2}'}]
+        assert test_dataset.to_dict() == {"col": ['{"a":1}', '{"b":2}']}
+        assert test_dataset.to_pandas()["col"].tolist() == ['{"a":1}', '{"b":2}']
+        batched = pd.concat(list(test_dataset.to_pandas(batched=True, batch_size=1)), ignore_index=True)
+        assert batched["col"].tolist() == ['{"a":1}', '{"b":2}']
+
+        nested = Dataset.from_dict(
+            {"col": [[{"a": 1}], [{"b": 2}]]}, features=Features({"col": List(Json(decode=False))})
+        )
+        assert nested.to_list() == [{"col": ['{"a":1}']}, {"col": ['{"b":2}']}]
+        struct = Dataset.from_dict(
+            {"col": [{"a": {"b": 1}}, {"a": {"b": 2}}]},
+            features=Features({"col": {"a": Json(decode=False)}}),
+        )
+        assert struct.to_dict() == {"col": [{"a": '{"b":1}'}, {"a": '{"b":2}'}]}
+
     def test_json_feature_keeps_none_as_null(self):
         # Regression test for the JSON type: a missing value (None) must be stored as a real
         # Arrow null, not as the JSON string "null". Otherwise null_count is wrong and a missing

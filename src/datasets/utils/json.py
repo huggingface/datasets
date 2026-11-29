@@ -141,13 +141,20 @@ def json_encode_fields_in_json_lines(original_batch: bytes, json_field_paths: li
     return batch
 
 
-def get_json_field_paths_from_feature(feature: "FeatureType") -> list[list[str]]:
+def get_json_field_paths_from_feature(feature: "FeatureType", decode_only: bool = False) -> list[list[str]]:
+    """Return the feature paths of Json columns.
+
+    Args:
+        feature: The feature to inspect.
+        decode_only: If True, skip Json features created with `decode=False`, whose
+            storage strings must be returned as-is by bulk export methods.
+    """
     from datasets.features.features import Json, _visit_with_path
 
     json_field_paths = []
 
     def get_json_type_path(_feature, feature_path):
-        if isinstance(_feature, Json):
+        if isinstance(_feature, Json) and (not decode_only or _feature.decode):
             json_field_paths.append(feature_path)
         return _feature
 
