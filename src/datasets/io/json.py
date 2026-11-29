@@ -1,7 +1,8 @@
+import json
 import multiprocessing
 import os
 from functools import partial
-from typing import BinaryIO, Optional, Union
+from typing import BinaryIO, List, Optional, Union
 
 import fsspec
 import pyarrow as pa
@@ -105,11 +106,6 @@ class JsonDatasetWriter:
         if compression not in [None, "infer", "gzip", "bz2", "xz"]:
             raise NotImplementedError(f"`datasets` currently does not support {compression} compression")
 
-        if not lines and self.batch_size < self.dataset.num_rows:
-            raise NotImplementedError(
-                "Output JSON will not be formatted correctly when lines = False and batch_size < number of rows in the dataset. Use pandas.DataFrame.to_json() instead."
-            )
-
         if isinstance(self.path_or_buf, (str, bytes, os.PathLike)):
             with fsspec.open(
                 self.path_or_buf, "wb", compression=compression, **(self.storage_options or {})
@@ -159,35 +155,100 @@ class JsonDatasetWriter:
         lines,
         **to_json_kwargs,
     ) -> int:
-        """Writes the pyarrow table as JSON lines to a binary file handle.
+        """Writes the pyarrow table as JSON or JSON Lines to a binary file handle.
 
         Caller is responsible for opening and closing the handle.
         """
-        if len(self.dataset) == 0 and not lines:
-            return file_obj.write(self._batch_json((0, orient, lines, to_json_kwargs)))
+        if len(self.dataset) == 0:
+            if not lines:
+                return file_obj.write(self._batch_json((0, orient, lines, to_json_kwargs)))
+            return 0
 
-        written = 0
-
+        # Collect batch results first
         if self.num_proc is None or self.num_proc == 1:
+            batch_results: List[bytes] = []
             for offset in hf_tqdm(
                 range(0, len(self.dataset), self.batch_size),
                 unit="ba",
                 desc="Creating json from Arrow format",
             ):
-                json_str = self._batch_json((offset, orient, lines, to_json_kwargs))
-                written += file_obj.write(json_str)
+                batch_results.append(self._batch_json((offset, orient, lines, to_json_kwargs)))
         else:
             num_rows, batch_size = len(self.dataset), self.batch_size
+            offsets = list(range(0, num_rows, batch_size))
             with multiprocessing.Pool(self.num_proc) as pool:
-                for json_str in hf_tqdm(
-                    pool.imap(
-                        self._batch_json,
-                        [(offset, orient, lines, to_json_kwargs) for offset in range(0, num_rows, batch_size)],
-                    ),
-                    total=(num_rows // batch_size) + 1 if num_rows % batch_size else num_rows // batch_size,
-                    unit="ba",
-                    desc="Creating json from Arrow format",
-                ):
-                    written += file_obj.write(json_str)
+                batch_results = list(
+                    hf_tqdm(
+                        pool.imap(
+                            self._batch_json,
+                            [(offset, orient, lines, to_json_kwargs) for offset in offsets],
+                        ),
+                        total=len(offsets),
+                        unit="ba",
+                        desc="Creating json from Arrow format",
+                    )
+                )
 
-        return written
+        # Write the results
+        if lines:
+            # JSON Lines format: each batch is already valid JSON Lines
+            written = 0
+            for batch_json in batch_results:
+                written += file_obj.write(batch_json)
+            return written
+        else:
+            # JSON array format: merge all batch outputs into one valid JSON
+            merged = self._merge_json_batches(batch_results, orient)
+            return file_obj.write(merged)
+
+    def _merge_json_batches(self, batch_results: List[bytes], orient) -> bytes:
+        """
+        Merge multiple pandas.to_json(lines=False) batch outputs into a single valid JSON.
+
+        Each batch output is a complete JSON structure produced by pandas.to_json().
+        For array-formatted orients (records, values), the content between [ and ]
+        is extracted and joined with commas, preserving pandas's original formatting.
+        For object-formatted orients (split, table, index, columns), batches are
+        parsed as JSON and the internal arrays are merged before re-serialization.
+        """
+        if len(batch_results) == 1:
+            return batch_results[0]
+
+        if orient in ("records", "values"):
+            # Array-format orients: extract content between outer [ and ]
+            contents = []
+            for batch in batch_results:
+                stripped = batch.rstrip(b"\n\r")
+                start = stripped.find(b"[")
+                end = stripped.rfind(b"]")
+                if start >= 0 and end > start:
+                    content = stripped[start + 1 : end].strip()
+                else:
+                    content = stripped.strip()
+                contents.append(content)
+            return b"[" + b",".join(contents) + b"]\n"
+        else:
+            # Object-format orients (split, table, index, columns)
+            # Parse each batch, merge internal arrays, re-serialize
+            parsed_batches = []
+            for batch_bytes in batch_results:
+                batch_str = batch_bytes.rstrip(b"\n\r").decode(self.encoding)
+                parsed_batches.append(json.loads(batch_str))
+
+            if orient == "split":
+                merged = parsed_batches[0]
+                for p in parsed_batches[1:]:
+                    merged["index"].extend(p["index"])
+                    merged["data"].extend(p["data"])
+            elif orient == "table":
+                merged = parsed_batches[0]
+                for p in parsed_batches[1:]:
+                    merged["data"].extend(p["data"])
+            else:
+                # "index" or "columns" - dict of dicts, just merge
+                merged = {}
+                for p in parsed_batches:
+                    merged.update(p)
+
+            return json.dumps(merged).encode(self.encoding) + b"\n"
+
