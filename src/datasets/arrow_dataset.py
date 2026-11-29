@@ -3914,7 +3914,17 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
 
         def prepare_outputs(pa_inputs, inputs, processed_inputs):
             nonlocal update_data
-            if not (update_data := (processed_inputs is not None)):
+            returns_data = processed_inputs is not None
+            if update_data is not None and returns_data != update_data:
+                # Whether the dataset is updated is decided per call, so mixing `None` and non-`None` outputs
+                # would either crash (writer not initialized) or silently drop examples / discard the update.
+                raise TypeError(
+                    "Provided `function` returned `None` for some examples (or batches) and a value for others. "
+                    "Make sure provided `function` always returns a `dict` (or a pyarrow table) to update the dataset, "
+                    "or always returns `None` if you are only interested in side effects. "
+                    "To remove examples from the dataset, use `.filter()` instead."
+                )
+            if not (update_data := returns_data):
                 return None
             if isinstance(processed_inputs, LazyDict):
                 processed_inputs = {
