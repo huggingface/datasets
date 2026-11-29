@@ -43,6 +43,10 @@ USE_TF = os.environ.get("USE_TF", "AUTO").upper()
 USE_TORCH = os.environ.get("USE_TORCH", "AUTO").upper()
 USE_JAX = os.environ.get("USE_JAX", "AUTO").upper()
 
+for env_var, value in (("USE_TF", USE_TF), ("USE_TORCH", USE_TORCH), ("USE_JAX", USE_JAX)):
+    if value not in ENV_VARS_TRUE_AND_AUTO_VALUES.union(ENV_VARS_FALSE_VALUES):
+        raise ValueError(f"Invalid value for {env_var}: {value!r}")
+
 TORCH_VERSION = "N/A"
 TORCH_AVAILABLE = False
 
