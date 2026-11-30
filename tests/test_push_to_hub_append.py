@@ -1129,8 +1129,74 @@ def test_append_infers_both_known_directories_without_configs(hub):
     hub.fs.pipe_file(hub.root + "/README.md", str(card).encode())
     data.push_to_hub(hub.repo_id, data_dir="more", append=True)
     patterns = MetadataConfigs.from_dataset_card_data(hub.card().data)["default"]["data_files"][0]["path"]
-    assert set(patterns) == {"data/train-*", "more/train-*"}
+    suffix = "-" + "[0-9]" * 5 + "-of-" + "[0-9]" * 5 + ".parquet"
+    assert set(patterns) == {f"data/train{suffix}", f"more/train{suffix}"}
     assert configured_rows(hub) == {"train": [{"x": 0}, {"x": 1}, {"x": 2}]}
+
+
+@pytest.mark.parametrize("legacy_glob", [False, True])
+@pytest.mark.parametrize(
+    "stray_name,stray_column",
+    [
+        ("train-raw.parquet", "x"),
+        ("train-raw.parquet", "other"),
+        ("train-extra-00000-of-00001.parquet", "other"),
+        ("train-00000-of-00001-backup.parquet", "x"),
+    ],
+)
+def test_append_ignores_unrelated_parquet(hub, legacy_glob, stray_name, stray_column):
+    Dataset.from_dict({"x": [0, 1, 2]}).push_to_hub(hub.repo_id)
+    train_path = "data/train-00000-of-00001.parquet"
+    stray_path = f"data/{stray_name}"
+    stray = BytesIO()
+    Dataset.from_dict({stray_column: [10, 20]}).to_parquet(stray)
+    hub.fs.pipe_file(hub.root + "/" + stray_path, stray.getvalue())
+    card = hub.card()
+    card.data.pop("dataset_info")
+    if not legacy_glob:
+        card.data.pop("configs")
+    hub.fs.pipe_file(hub.root + "/README.md", str(card).encode())
+    original_size = footer_size(hub.files()[train_path])
+    hub.uploads.clear()
+
+    Dataset.from_dict({"x": [3]}).push_to_hub(hub.repo_id, append=True)
+
+    info = DatasetInfosDict.from_dataset_card_data(hub.card().data)["default"]
+    assert info.splits["train"].num_examples == 4
+    assert info.splits["train"].num_bytes == original_size + 8
+    assert configured_rows(hub) == {"train": [{"x": i} for i in range(4)]}
+    assert hub.files()[stray_path] == stray.getvalue()
+    assert hub.downloads == hub.uploads == [train_path]
+    assert stray_path not in [op.path_in_repo for op in hub.commits[-1]]
+
+
+@pytest.mark.parametrize("legacy_glob", [False, True])
+def test_append_reuses_generated_shards(hub, legacy_glob):
+    Dataset.from_dict({"x": [0]}).push_to_hub(hub.repo_id)
+    # Reserve the ordinary stem so the append writer allocates a generation.
+    hub.fs.touch(hub.root + "/data/train-notes.txt")
+    Dataset.from_dict({"x": [1]}).push_to_hub(hub.repo_id, append=True, num_shards=2)
+
+    tail = "data/train-append-1-00001-of-00002.parquet"
+    assert tail in hub.files()
+    assert configured_rows(hub) == {"train": [{"x": 0}, {"x": 1}]}
+    card = hub.card()
+    card.data.pop("dataset_info")
+    if legacy_glob:
+        card.data["configs"] = [{"config_name": "default", "data_files": [{"split": "train", "path": "data/train-*"}]}]
+        stray = BytesIO()
+        Dataset.from_dict({"x": [10]}).to_parquet(stray)
+        hub.fs.pipe_file(hub.root + "/data/train-raw.parquet", stray.getvalue())
+    else:
+        card.data.pop("configs")
+    hub.fs.pipe_file(hub.root + "/README.md", str(card).encode())
+
+    Dataset.from_dict({"x": [2]}).push_to_hub(hub.repo_id, append=True)
+
+    assert configured_rows(hub) == {"train": [{"x": 0}, {"x": 1}, {"x": 2}]}
+    info = DatasetInfosDict.from_dataset_card_data(hub.card().data)["default"]
+    assert info.splits["train"].num_examples == 3
+    assert hub.downloads[-1] == hub.uploads[-1] == tail
 
 
 def test_append_measures_the_last_shard_from_its_parquet_footer(hub):

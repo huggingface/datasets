@@ -164,6 +164,9 @@ logger = logging.get_logger(__name__)
 PUSH_TO_HUB_WITHOUT_METADATA_CONFIGS_SPLIT_PATTERN_SHARDED = (
     "data/{split}-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9]*.parquet"
 )
+_PARQUET_SHARD_GLOB_SUFFIX = "-" + "[0-9]" * 5 + "-of-" + "[0-9]" * 5 + ".parquet"
+_PARQUET_SHARD_REGEX_SUFFIX = r"-(\d{5,})-of-(\d{5,})\.parquet"
+_PARQUET_APPEND_GENERATION = r"(?:-append-[1-9]\d*)?"
 
 
 class DatasetInfoMixin:
@@ -6976,7 +6979,9 @@ def _append_to_repo(
                 # logical unit. Use the reader's safe cast before preparing uploads.
                 dset = dset.cast(card_features, cache_file_name=os.path.join(temporary_dir, f"{split}.arrow"))
                 splits_info[index].num_bytes = dset._estimate_nbytes() if len(dset) else 0
-            pattern = re.compile(rf"{re.escape(path_prefix)}{re.escape(split)}-(\d{{5,}})-of-(\d{{5,}})\.parquet")
+            pattern = re.compile(
+                rf"{re.escape(path_prefix + split)}{_PARQUET_APPEND_GENERATION}{_PARQUET_SHARD_REGEX_SUFFIX}"
+            )
             if data_files is not None:
                 paths = _resolve_parquet_paths_for_append(fs, split, data_files.get(split, []))
                 files = [tree_by_path[path] for path in paths]
@@ -7351,28 +7356,37 @@ def _get_parquet_patterns_for_append(
     directories = list(dict.fromkeys([config_name if config_name != "default" else "data", data_dir]))
     for directory in directories:
         prefix = "" if directory == "." else directory + "/"
-        pattern = re.compile(rf"{re.escape(prefix)}(.+)-\d{{5,}}-of-\d{{5,}}\.parquet")
+        pattern = re.compile(
+            rf"{re.escape(prefix)}(?P<stem>(?P<split>.+?){_PARQUET_APPEND_GENERATION}){_PARQUET_SHARD_REGEX_SUFFIX}"
+        )
         try:
             paths = fs.glob(f"{prefix}*.parquet")
         except EntryNotFoundError:
             paths = []
         for path in paths:
-            if match := pattern.fullmatch(path):
-                inferred = data_files.setdefault(match[1], [])
-                split_pattern = f"{prefix}{match[1]}-*"
+            if (match := pattern.fullmatch(path)) and re.fullmatch(_split_re, match["split"]):
+                stem, split, index, total = match.groups()
+                inferred = data_files.setdefault(split, [])
+                # Shard numbers wider than five digits need an exact path.
+                split_pattern = (
+                    f"{prefix}{stem}{_PARQUET_SHARD_GLOB_SUFFIX}" if len(index) == len(total) == 5 else path
+                )
                 if split_pattern not in inferred:
                     inferred.append(split_pattern)
     return data_files
 
 
 def _resolve_parquet_paths_for_append(fs: DirFileSystem, split: str, patterns: list[str]) -> list[str]:
-    """Resolve every mapped Parquet file in card order, regardless of its filename."""
+    """Resolve Parquet mappings in card order, limiting legacy split globs to shards."""
+    legacy_glob = f"{split}-*"
+    shard_pattern = re.compile(rf"{re.escape(split)}{_PARQUET_APPEND_GENERATION}{_PARQUET_SHARD_REGEX_SUFFIX}")
     return list(
         dict.fromkeys(
             posixpath.normpath(path)
             for pattern in patterns
             for path in sorted(fs.glob(posixpath.normpath(pattern)))
             if path.endswith(".parquet")
+            if posixpath.basename(pattern) != legacy_glob or shard_pattern.fullmatch(posixpath.basename(path))
             if not _is_inside_unrequested_special_dir(path, pattern)
             if not _is_unrequested_hidden_file_or_is_inside_unrequested_hidden_dir(path, pattern)
         )
