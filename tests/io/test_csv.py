@@ -27,7 +27,7 @@ def test_dataset_to_csv_compression(num_proc, empty, infer, compression, extensi
         dataset = dataset.select([])
     output_csv = tmp_path / f"out.csv.{extension}"
     kwargs = {} if infer else {"compression": compression}
-    written = dataset.to_csv(output_csv, batch_size=1, num_proc=num_proc, **kwargs)
+    written = dataset.to_csv(output_csv, batch_size=1, num_proc=num_proc, lineterminator="\n", **kwargs)
     expected = b"text\n" if empty else b"text\nalpha\nbeta\ngamma\n"
     assert decompress(output_csv.read_bytes()) == expected
     assert written == len(expected)
@@ -35,13 +35,15 @@ def test_dataset_to_csv_compression(num_proc, empty, infer, compression, extensi
 
 def test_dataset_to_csv_compression_none(tmp_path):
     output_csv = tmp_path / "out.csv.gz"
-    Dataset.from_dict({"text": ["alpha"]}).to_csv(output_csv, compression=None)
+    Dataset.from_dict({"text": ["alpha"]}).to_csv(output_csv, compression=None, lineterminator="\n")
     assert output_csv.read_bytes() == b"text\nalpha\n"
 
 
 def test_dataset_to_csv_compression_fsspec(mockfs):
     output_csv = "mock://out.csv.gz"
-    Dataset.from_dict({"text": ["alpha"]}).to_csv(output_csv, storage_options=mockfs.storage_options)
+    Dataset.from_dict({"text": ["alpha"]}).to_csv(
+        output_csv, storage_options=mockfs.storage_options, lineterminator="\n"
+    )
     with fsspec.open(output_csv, "rb", **mockfs.storage_options) as buffer:
         assert gzip.decompress(buffer.read()) == b"text\nalpha\n"
 
