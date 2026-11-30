@@ -136,6 +136,42 @@ def test_map_nested_num_proc(iterable_length, num_proc, expected_num_proc):
 
 class TempSeedTest(TestCase):
     @require_tf
+    def test_tensorflow_graph_mode_does_not_change_random_state(self):
+        import tensorflow as tf
+
+        np.random.seed(123)
+        np_state = np.random.get_state()
+        tf_generator = tf.random.get_global_generator()
+
+        with tf.Graph().as_default():
+            with pytest.raises(ValueError, match="only available in eager mode"):
+                with temp_seed(42, set_tensorflow=True):
+                    pass
+
+        np.testing.assert_equal(np.random.get_state(), np_state)
+        self.assertIs(tf.random.get_global_generator(), tf_generator)
+
+    @require_tf
+    def test_tensorflow_setup_failure_restores_random_state(self):
+        import tensorflow as tf
+        from tensorflow.python.eager import context as tfpycontext
+
+        np.random.seed(123)
+        np_state = np.random.get_state()
+        tf_generator = tf.random.get_global_generator()
+        tf_context = tfpycontext.context()
+        tf_seed = tf_context._seed
+
+        with patch.object(tf_context, "_set_global_seed", side_effect=RuntimeError("setup failed")):
+            with pytest.raises(RuntimeError, match="setup failed"):
+                with temp_seed(42, set_tensorflow=True):
+                    pass
+
+        np.testing.assert_equal(np.random.get_state(), np_state)
+        self.assertIs(tf.random.get_global_generator(), tf_generator)
+        self.assertEqual(tf_context._seed, tf_seed)
+
+    @require_tf
     def test_tensorflow(self):
         import tensorflow as tf
         from tensorflow.keras import layers

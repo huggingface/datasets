@@ -25,7 +25,7 @@ import re
 import types
 import warnings
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import fields, is_dataclass
 from queue import Empty
 from shutil import disk_usage
@@ -241,56 +241,61 @@ def temporary_assignment(obj, attr, value):
 
 @contextmanager
 def temp_seed(seed: int, set_pytorch=False, set_tensorflow=False):
-    """Temporarily set the random seed. This works for python numpy, pytorch and tensorflow."""
-    np_state = np.random.get_state()
-    np.random.seed(seed)
+    """Temporarily set the random seed. This works for python numpy, pytorch and tensorflow.
 
-    if set_pytorch and config.TORCH_AVAILABLE:
-        import torch
-
-        torch_state = torch.random.get_rng_state()
-        torch.random.manual_seed(seed)
-
-        if torch.cuda.is_available():
-            torch_cuda_states = torch.cuda.get_rng_state_all()
-            torch.cuda.manual_seed_all(seed)
-
+    The previous random states are restored when the context exits. They are also restored if setting
+    the seed fails part-way (for example if TensorFlow is not in eager mode), so that no random state is
+    modified when an exception is raised.
+    """
     if set_tensorflow and config.TF_AVAILABLE:
         import tensorflow as tf
-        from tensorflow.python.eager import context as tfpycontext
-
-        tf_state = tf.random.get_global_generator()
-        temp_gen = tf.random.Generator.from_seed(seed)
-        tf.random.set_global_generator(temp_gen)
 
         if not tf.executing_eagerly():
             raise ValueError("Setting random seed for TensorFlow is only available in eager mode")
 
-        tf_context = tfpycontext.context()  # eager mode context
-        tf_seed = tf_context._seed
-        tf_rng_initialized = hasattr(tf_context, "_rng")
-        if tf_rng_initialized:
-            tf_rng = tf_context._rng
-        tf_context._set_global_seed(seed)
-
-    try:
-        yield
-    finally:
-        np.random.set_state(np_state)
+    with ExitStack() as stack:
+        # Each restore callback is registered right after the corresponding state is saved,
+        # so it also runs if a later step of the setup raises.
+        np_state = np.random.get_state()
+        stack.callback(np.random.set_state, np_state)
+        np.random.seed(seed)
 
         if set_pytorch and config.TORCH_AVAILABLE:
-            torch.random.set_rng_state(torch_state)
+            import torch
+
+            torch_state = torch.random.get_rng_state()
+            stack.callback(torch.random.set_rng_state, torch_state)
+            torch.random.manual_seed(seed)
+
             if torch.cuda.is_available():
-                torch.cuda.set_rng_state_all(torch_cuda_states)
+                torch_cuda_states = torch.cuda.get_rng_state_all()
+                stack.callback(torch.cuda.set_rng_state_all, torch_cuda_states)
+                torch.cuda.manual_seed_all(seed)
 
         if set_tensorflow and config.TF_AVAILABLE:
-            tf.random.set_global_generator(tf_state)
+            from tensorflow.python.eager import context as tfpycontext
 
-            tf_context._seed = tf_seed
-            if tf_rng_initialized:
-                tf_context._rng = tf_rng
-            else:
-                delattr(tf_context, "_rng")
+            tf_state = tf.random.get_global_generator()
+            stack.callback(tf.random.set_global_generator, tf_state)
+            temp_gen = tf.random.Generator.from_seed(seed)
+            tf.random.set_global_generator(temp_gen)
+
+            tf_context = tfpycontext.context()  # eager mode context
+            tf_seed = tf_context._seed
+            tf_rng_initialized = hasattr(tf_context, "_rng")
+            tf_rng = tf_context._rng if tf_rng_initialized else None
+
+            def restore_tf_context():
+                tf_context._seed = tf_seed
+                if tf_rng_initialized:
+                    tf_context._rng = tf_rng
+                elif hasattr(tf_context, "_rng"):
+                    delattr(tf_context, "_rng")
+
+            stack.callback(restore_tf_context)
+            tf_context._set_global_seed(seed)
+
+        yield
 
 
 def unique_values(values):
