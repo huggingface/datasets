@@ -44,6 +44,7 @@ def test_streaming_dl_manager_download_dummy_url():
     [
         "zip://train-00000.tar.gz::https://foo.bar/data.zip",
         "https://foo.bar/train.tar.gz",
+        "https://foo.bar/train.tar.gz?download=1",
         "https://foo.bar/train.tgz",
         "https://foo.bar/train.tar",
     ],
