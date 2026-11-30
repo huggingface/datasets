@@ -87,7 +87,7 @@ from .data_files import (
     sanitize_patterns,
 )
 from .download.streaming_download_manager import xgetsize
-from .features import ClassLabel, Features, List, Value
+from .features import ClassLabel, Features, Image, List, Value
 from .features.features import (
     FeatureType,
     _align_features,
@@ -97,6 +97,7 @@ from .features.features import (
     pandas_types_mapper,
     require_decoding,
 )
+from .features.image import encode_pil_image
 from .filesystems import is_remote_filesystem
 from .fingerprint import (
     fingerprint_transform,
@@ -628,6 +629,18 @@ def update_metadata_with_features(table: Table, features: Features):
     return table
 
 
+def _pandas_image_columns(df: pd.DataFrame) -> Iterator[int]:
+    if "PIL.Image" in sys.modules:
+        import PIL.Image
+
+        for position, (_, column) in enumerate(df.items()):
+            if column.dtype != object:
+                continue
+            values = column.dropna()
+            if not values.empty and all(isinstance(value, PIL.Image.Image) for value in values):
+                yield position
+
+
 def _check_table(table) -> Table:
     """We check the table type to make sure it's an instance of :class:`datasets.table.Table`"""
     if isinstance(table, pa.Table):
@@ -949,10 +962,22 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         if info is None:
             info = DatasetInfo()
         info.features = features
-        table = InMemoryTable.from_pandas(
-            df=df,
-            preserve_index=preserve_index,
-        )
+        try:
+            table = InMemoryTable.from_pandas(df, preserve_index=preserve_index)
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            image_columns = list(_pandas_image_columns(df))
+            if not image_columns:
+                raise
+
+            df = df.copy(deep=False)
+            for position in image_columns:
+                column = df.iloc[:, position]
+                df[column.name] = column.map(encode_pil_image, na_action="ignore")
+            table = InMemoryTable.from_pandas(df, preserve_index=preserve_index)
+            if features is None:
+                features = Features.from_arrow_schema(table.schema)
+                for position in image_columns:
+                    features[table.column_names[position]] = Image()
         if features is not None:
             # more expensive cast than InMemoryTable.from_pandas(..., schema=features.arrow_schema)
             # needed to support the str to Audio conversion for instance
