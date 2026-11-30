@@ -787,6 +787,19 @@ def test_generator_based_builder_download_and_prepare_sharded(tmp_path):
     assert sum(parquet_file.metadata.num_rows for parquet_file in parquet_files) == 100
 
 
+@pytest.mark.parametrize("max_shard_size, expected_num_shards", [(None, 1), (1, 4)])
+def test_generator_based_builder_download_and_prepare_with_placeholders_in_output_dir(
+    tmp_path, max_shard_size, expected_num_shards
+):
+    builder = DummyGeneratorBasedBuilderWithIntegers(cache_dir=tmp_path, writer_batch_size=25)
+    output_dir = tmp_path / "output-JJJJJ-SSSSS-of-NNNNN"
+
+    builder.download_and_prepare(output_dir, max_shard_size=max_shard_size)
+
+    assert len(list(output_dir.glob("*.arrow"))) == expected_num_shards
+    assert builder.as_dataset("train")["id"][:] == list(range(100))
+
+
 def test_generator_based_builder_download_and_prepare_with_max_shard_size(tmp_path):
     writer_batch_size = 25
     builder = DummyGeneratorBasedBuilder(cache_dir=tmp_path, writer_batch_size=writer_batch_size)
