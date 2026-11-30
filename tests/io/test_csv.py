@@ -213,7 +213,7 @@ def test_dataset_to_csv_append(mode, num_proc, tmp_path):
     output_csv.write_text("text\nexisting\n", encoding="utf-8")
     dataset = Dataset.from_dict({"text": ["new", "last"]})
 
-    written = dataset.to_csv(output_csv, mode=mode, header=False, batch_size=1, num_proc=num_proc)
+    written = dataset.to_csv(output_csv, lineterminator="\n", mode=mode, header=False, batch_size=1, num_proc=num_proc)
 
     assert output_csv.read_text(encoding="utf-8") == "text\nexisting\nnew\nlast\n"
     assert written == len(b"new\nlast\n")
@@ -228,7 +228,7 @@ def test_dataset_to_csv_exclusive(mode, num_proc, num_rows, tmp_path):
     dataset = Dataset.from_dict({"text": ["new", "last"][:num_rows]})
 
     with pytest.raises(FileExistsError):
-        dataset.to_csv(output_csv, mode=mode, batch_size=1, num_proc=num_proc)
+        dataset.to_csv(output_csv, lineterminator="\n", mode=mode, batch_size=1, num_proc=num_proc)
 
     assert output_csv.read_bytes() == b"text\nexisting\n"
 
@@ -238,7 +238,7 @@ def test_dataset_to_csv_mode_creates_file(mode, tmp_path):
     output_csv = tmp_path / "out.csv"
     dataset = Dataset.from_dict({"text": ["new", "last"]})
 
-    written = dataset.to_csv(output_csv, mode=mode, batch_size=1)
+    written = dataset.to_csv(output_csv, lineterminator="\n", mode=mode, batch_size=1)
 
     assert output_csv.read_bytes() == b"text\nnew\nlast\n"
     assert written == len(b"text\nnew\nlast\n")
@@ -250,7 +250,7 @@ def test_dataset_to_csv_mode_truncates_file(mode, tmp_path):
     output_csv.write_bytes(b"text\nexisting\n")
     dataset = Dataset.from_dict({"text": ["new"]})
 
-    dataset.to_csv(output_csv, **({"mode": mode} if mode else {}))
+    dataset.to_csv(output_csv, lineterminator="\n", **({"mode": mode} if mode else {}))
 
     assert output_csv.read_bytes() == b"text\nnew\n"
 
@@ -258,13 +258,15 @@ def test_dataset_to_csv_mode_truncates_file(mode, tmp_path):
 def test_dataset_to_csv_modes_fsspec(mockfs):
     output_csv = "mock://out.csv"
     dataset = Dataset.from_dict({"text": ["new", "last"]})
-    dataset.to_csv(output_csv, mode="x", batch_size=1, storage_options=mockfs.storage_options)
-    dataset.to_csv(output_csv, mode="a", header=False, batch_size=1, storage_options=mockfs.storage_options)
+    dataset.to_csv(output_csv, lineterminator="\n", mode="x", batch_size=1, storage_options=mockfs.storage_options)
+    dataset.to_csv(
+        output_csv, lineterminator="\n", mode="a", header=False, batch_size=1, storage_options=mockfs.storage_options
+    )
 
     with mockfs.open(output_csv, "rb") as buffer:
         assert buffer.read() == b"text\nnew\nlast\nnew\nlast\n"
     with pytest.raises(FileExistsError):
-        dataset.to_csv(output_csv, mode="x", storage_options=mockfs.storage_options)
+        dataset.to_csv(output_csv, lineterminator="\n", mode="x", storage_options=mockfs.storage_options)
     with mockfs.open(output_csv, "rb") as buffer:
         assert buffer.read() == b"text\nnew\nlast\nnew\nlast\n"
 
@@ -274,7 +276,7 @@ def test_dataset_to_csv_mode_with_buffer(mode):
     dataset = Dataset.from_dict({"text": ["new", "last"]})
     with io.BytesIO(b"text\nexisting\n") as buffer:
         buffer.seek(0, io.SEEK_END)
-        written = dataset.to_csv(buffer, mode=mode, header=False, batch_size=1)
+        written = dataset.to_csv(buffer, lineterminator="\n", mode=mode, header=False, batch_size=1)
         assert not buffer.closed
         assert buffer.getvalue() == b"text\nexisting\nnew\nlast\n"
         assert written == len(b"new\nlast\n")
