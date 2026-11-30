@@ -1217,7 +1217,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         Get a Dataset from a list containing the examples:
 
         ```py
-        >>> ds = Dataset.from_list([{"text": "hello there !"}, {"text": "general kenobi !"}]})
+        >>> ds = Dataset.from_list([{"text": "hello there !"}, {"text": "general kenobi !"}])
         ```
 
         Pass features to set the column types, e.g. for an image dataset:
