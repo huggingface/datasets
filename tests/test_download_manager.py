@@ -228,6 +228,12 @@ def test_iter_archive_read_error_redacts_url(manager_cls, nested, tmp_path):
         ("https://user:pass::private-secret@host/shard.tar", "https://host/shard.tar"),
         ("https://host/shard.tar?token=public-prefix::private-secret", "https://host/shard.tar"),
         ("https://host/shard.tar?token=public-prefix::https://private-secret", "https://host/shard.tar"),
+        (r"zip://inner.tar::C:\Users\user@corp\outer.zip", r"zip://inner.tar::C:\Users\user@corp\outer.zip"),
+        ("zip://inner.tar::archive@main.zip", "zip://inner.tar::archive@main.zip"),
+        (
+            "tar://inner@name.tar::memory://user:password@host/outer.tar",
+            "tar://inner@name.tar::memory://host/outer.tar",
+        ),
     ],
 )
 def test_iter_archive_read_error_includes_origin(manager_cls, origin, expected_origin, tmp_path):

@@ -1384,10 +1384,14 @@ def xxml_dom_minidom_parse(filename_or_file, download_config: Optional[DownloadC
 
 def _sanitize_urlpath(urlpath: str) -> str:
     # A double colon can also occur in IPv6 addresses, credentials and query strings.
-    scheme = r"(?:^|::)[a-zA-Z][a-zA-Z0-9+.-]*://"
-    if re.search(scheme, urlpath):
+    archive_protocols = "|".join(
+        re.escape(protocol) for protocol in ("tar", "zip", *(fs.protocol for fs in COMPRESSION_FILESYSTEMS))
+    )
+    # Archive hops contain member paths, not URL authorities.
+    scheme = rf"(?:^|::)(?!(?:{archive_protocols})://)[a-zA-Z][a-zA-Z0-9+.-]*://"
+    if re.search(scheme, urlpath, flags=re.IGNORECASE):
         urlpath = re.split(r"[?#]", urlpath, maxsplit=1)[0]
-        urlpath = re.sub(rf"({scheme})[^/]*@", r"\1", urlpath)
+        urlpath = re.sub(rf"({scheme})[^/]*@", r"\1", urlpath, flags=re.IGNORECASE)
     return urlpath
 
 
