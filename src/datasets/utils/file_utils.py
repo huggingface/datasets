@@ -1383,13 +1383,12 @@ def xxml_dom_minidom_parse(filename_or_file, download_config: Optional[DownloadC
 
 
 def _sanitize_urlpath(urlpath: str) -> str:
-    hops = []
-    for hop in urlpath.split("::"):
-        if "://" in hop:
-            parsed = urlparse(hop)
-            hop = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
-        hops.append(hop)
-    return "::".join(hops)
+    # A double colon can also occur in IPv6 addresses, credentials and query strings.
+    scheme = r"(?:^|::)[a-zA-Z][a-zA-Z0-9+.-]*://"
+    if re.search(scheme, urlpath):
+        urlpath = re.split(r"[?#]", urlpath, maxsplit=1)[0]
+        urlpath = re.sub(rf"({scheme})[^/]*@", r"\1", urlpath)
+    return urlpath
 
 
 class ArchiveIterable(TrackedIterableFromGenerator):
@@ -1439,20 +1438,20 @@ class ArchiveIterable(TrackedIterableFromGenerator):
     def _iter_from_urlpath(
         cls, urlpath: str, download_config: Optional[DownloadConfig] = None
     ) -> Generator[tuple, None, None]:
-        compression = _get_extraction_protocol(urlpath, download_config=download_config)
-        # Set block_size=0 to get faster streaming
-        # (e.g. for hf:// and https:// it uses streaming Requests file-like instances)
-        with xopen(urlpath, "rb", download_config=download_config, block_size=0) as f:
-            if compression == "zip":
-                yield from cls._iter_zip(f)
-            else:
-                try:
+        try:
+            compression = _get_extraction_protocol(urlpath, download_config=download_config)
+            # Set block_size=0 to get faster streaming
+            # (e.g. for hf:// and https:// it uses streaming Requests file-like instances)
+            with xopen(urlpath, "rb", download_config=download_config, block_size=0) as f:
+                if compression == "zip":
+                    yield from cls._iter_zip(f)
+                else:
                     yield from cls._iter_tar(f)
-                except tarfile.ReadError as e:
-                    path = repr(_sanitize_urlpath(str(urlpath)))
-                    if isinstance(urlpath, tracked_str) and (origin := urlpath.get_origin()) != str(urlpath):
-                        path += f" (origin={_sanitize_urlpath(origin)})"
-                    raise tarfile.ReadError(f"Failed to read TAR archive {path}: {e}") from e
+        except tarfile.ReadError as e:
+            path = repr(_sanitize_urlpath(str(urlpath)))
+            if isinstance(urlpath, tracked_str) and (origin := urlpath.get_origin()) != str(urlpath):
+                path += f" (origin={_sanitize_urlpath(origin)})"
+            raise tarfile.ReadError(f"Failed to read TAR archive {path}: {e}") from e
 
     @classmethod
     def from_buf(cls, fileobj) -> "ArchiveIterable":

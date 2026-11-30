@@ -224,6 +224,10 @@ def test_iter_archive_read_error_redacts_url(manager_cls, nested, tmp_path):
     [
         ("hf://datasets/org/repo@main/shard.tar", "hf://datasets/org/repo@main/shard.tar"),
         ("https://user:password@host/shard.tar?token=secret#fragment", "https://host/shard.tar"),
+        ("https://user:password@[2001:db8::1]/shard.tar", "https://[2001:db8::1]/shard.tar"),
+        ("https://user:pass::private-secret@host/shard.tar", "https://host/shard.tar"),
+        ("https://host/shard.tar?token=public-prefix::private-secret", "https://host/shard.tar"),
+        ("https://host/shard.tar?token=public-prefix::https://private-secret", "https://host/shard.tar"),
     ],
 )
 def test_iter_archive_read_error_includes_origin(manager_cls, origin, expected_origin, tmp_path):
@@ -240,8 +244,34 @@ def test_iter_archive_read_error_includes_origin(manager_cls, origin, expected_o
         assert "password" not in message
         assert "secret" not in message
         assert "fragment" not in message
+        assert "private-secret" not in message
+        assert isinstance(exc_info.value.__cause__, tarfile.ReadError)
     finally:
         tracked_str.origins.pop(str.__repr__(archive_path))
+
+
+@pytest.mark.parametrize("manager_cls", [DownloadManager, StreamingDownloadManager])
+@pytest.mark.parametrize("corrupt_outer", [False, True])
+def test_iter_archive_read_error_includes_chained_tar_path(manager_cls, corrupt_outer, tmp_path):
+    remote_path = f"memory://{tmp_path.name}/outer.tar"
+    content = b"not a TAR archive"
+    if not corrupt_outer:
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("inner.tar")
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+        content = payload.getvalue()
+    fs, path = fsspec.core.url_to_fs(remote_path)
+    fs.pipe(path, content)
+    archive_path = f"tar://inner.tar::{remote_path}"
+    try:
+        with pytest.raises(tarfile.ReadError) as exc_info:
+            next(iter(manager_cls().iter_archive(archive_path)))
+        assert archive_path in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, tarfile.ReadError)
+    finally:
+        fs.rm(path)
 
 
 @pytest.mark.parametrize("archive_nested_jsonl", ["tar_nested_jsonl_path", "zip_nested_jsonl_path"])
