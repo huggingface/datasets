@@ -5453,6 +5453,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 <Added version="2.19.0"/>
             **to_csv_kwargs (additional keyword arguments):
                 Parameters to pass to pandas's [`pandas.DataFrame.to_csv`](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.to_csv.html).
+                For file paths, `compression` supports `"gzip"`, `"bz2"`, `"xz"`, `"infer"` (the default), or `None`.
+                Compression is inferred from the file extension and is not supported for binary buffers.
 
                 <Changed version="2.10.0">
 
