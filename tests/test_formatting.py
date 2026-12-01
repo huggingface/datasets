@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from datasets import Audio, Features, Image, IterableDataset
+from datasets import Audio, Dataset, Features, Image, IterableDataset
 from datasets.formatting import NumpyFormatter, PandasFormatter, PythonFormatter, query_table
 from datasets.formatting.formatting import (
     LazyBatch,
@@ -303,6 +303,16 @@ class FormatterTest(TestCase):
         batch = formatter.format_batch(pa_table)
         self.assertEqual(batch["a"].dtype, np.dtype(np.float16))
         self.assertEqual(batch["c"].dtype, np.dtype(np.float16))
+
+    def test_numpy_formatter_preserves_uint64(self):
+        row_ids = [0, np.iinfo(np.uint64).max]
+        dataset = Dataset(pa.table({"row_id": pa.array(row_ids, type=pa.uint64())}))
+        formatted = dataset.with_format("numpy")
+
+        self.assertEqual(formatted[1]["row_id"], row_ids[1])
+        for values in (formatted[:]["row_id"], formatted["row_id"][:]):
+            self.assertEqual(values.dtype, np.dtype(np.uint64))
+            self.assertEqual(values.tolist(), row_ids)
 
     @require_pil
     def test_numpy_formatter_image(self):
