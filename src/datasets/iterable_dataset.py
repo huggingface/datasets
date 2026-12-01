@@ -119,6 +119,10 @@ def _rename_columns_fn(example: Union[dict, pa.Table], column_mapping: dict[str,
 def add_column_fn(example: dict, idx: int, name: str, column: list[dict]):
     if name in example:
         raise ValueError(f"Error when adding {name}: column {name} is already in the dataset.")
+    if idx >= len(column):
+        raise ValueError(
+            f"Error when adding {name}: the column has only {len(column)} values for a dataset with more rows."
+        )
     return {name: column[idx]}
 
 
