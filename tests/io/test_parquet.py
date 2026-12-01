@@ -301,6 +301,14 @@ def test_get_arrow_writer_batch_size_from_features(feature, expected):
     assert get_arrow_writer_batch_size_from_features(feature) == expected
 
 
+def test_dataset_to_parquet_explicit_batch_size_with_null_column(tmp_path):
+    dataset = Dataset.from_dict({"a": [None] * 5})
+    parquet_path = tmp_path / "data.parquet"
+    dataset.to_parquet(parquet_path, batch_size=2)
+    metadata = pq.read_metadata(parquet_path)
+    assert [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)] == [2, 2, 1]
+
+
 def test_dataset_to_parquet_fsspec(dataset, mockfs):
     dataset_path = "mock://my_dataset.csv"
     writer = ParquetDatasetWriter(dataset, dataset_path, storage_options=mockfs.storage_options)
