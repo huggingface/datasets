@@ -772,6 +772,30 @@ class TestxPath:
             (tmp_path / "file.txt").touch()
         assert xexists(input_path) is exists
 
+    @pytest.mark.parametrize("method, helper", [("exists", "xexists"), ("is_file", "xisfile"), ("is_dir", "xisdir")])
+    @pytest.mark.parametrize("use_override", [False, True])
+    def test_xpath_checks_download_config(self, method, helper, use_override):
+        url = "hf://datasets/org/repo/file.txt"
+        stored_config = DownloadConfig(token="stored-token")
+        path = xPath(url, download_config=stored_config)
+
+        with patch(f"datasets.utils.file_utils.{helper}", return_value=True) as check:
+            if use_override:
+                override = DownloadConfig(token=False)
+                assert getattr(path, method)(download_config=override) is True
+                check.assert_called_once_with(url, download_config=override)
+            else:
+                assert getattr(path, method)() is True
+                check.assert_called_once_with(url, download_config=stored_config)
+
+    def test_xpath_checks_derived_local_path(self, tmp_path):
+        (tmp_path / "file.txt").touch()
+        path = xPath(tmp_path / "other.txt").with_name("file.txt")
+
+        assert path.exists()
+        assert path.is_file()
+        assert not path.is_dir()
+
     @pytest.mark.parametrize(
         "input_path, pattern, expected_paths",
         [
