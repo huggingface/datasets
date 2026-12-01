@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from datasets import Audio, Features, Image, IterableDataset
+from datasets import Audio, Dataset, Features, Image, IterableDataset
 from datasets.formatting import NumpyFormatter, PandasFormatter, PythonFormatter, query_table
 from datasets.formatting.formatting import (
     LazyBatch,
@@ -590,6 +590,21 @@ class FormatterTest(TestCase):
         assert batch["b"] == _COL_B
         jnp.allclose(batch["c"], jnp.array(_COL_C, dtype=jnp.float32))
         assert batch["c"].shape == np.array(_COL_C).shape
+
+    @require_jax
+    def test_jax_formatter_preserves_unsigned_integers(self):
+        import jax
+        import jax.numpy as jnp
+
+        arrow_type, jax_dtype = (pa.uint64(), jnp.uint64) if jax.config.jax_enable_x64 else (pa.uint32(), jnp.uint32)
+        max_id = 2**arrow_type.bit_width - 1
+        table = pa.table({"id": pa.array([0, max_id], type=arrow_type)})
+        dataset = Dataset(table).with_format("jax")
+
+        assert dataset[1]["id"].dtype == jax_dtype
+        assert dataset[1]["id"].item() == max_id
+        assert dataset[:]["id"].dtype == jax_dtype
+        assert dataset[:]["id"].tolist() == [0, max_id]
 
     @require_jax
     def test_jax_formatter_jnp_array_kwargs(self):
