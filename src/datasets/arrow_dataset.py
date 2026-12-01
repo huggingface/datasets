@@ -3240,7 +3240,11 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         ...
 
     def __getitem__(self, key):  # noqa: F811
-        """Can be used to index columns (by string names) or rows (by integer index or iterable of indices or bools)."""
+        """Index columns by name or rows by integer, slice, or iterable of indices.
+
+        An iterable key must have a length and allow multiple passes. Convert a finite iterator of indices to a list
+        before indexing.
+        """
         if isinstance(key, str):
             if self._format_type is None or self._format_type not in ("arrow", "pandas", "polars"):
                 return Column(self, key)

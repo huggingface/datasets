@@ -92,6 +92,8 @@ Slicing returns a slice - or subset - of the dataset, which is useful for viewin
   'the film provides some great insight into the neurotic mindset of all comics -- even those who have reached the absolute top of the game .']}
 ```
 
+To select specific rows in a different order, pass their indices as a list, such as `dataset[[2, 0]]`. The key needs a length and must allow multiple passes. Lists, tuples, ranges, and one-dimensional NumPy arrays of integers meet these requirements. If your row indices come from a finite iterator or generator, convert it to a list first with `dataset[list(row_indices)]`.
+
 ## IterableDataset
 
 An [`IterableDataset`] is loaded when you set the `streaming` parameter to `True` in [`~datasets.load_dataset`]:
