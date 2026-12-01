@@ -2374,6 +2374,21 @@ class RepeatExamplesIterable(_BaseExamplesIterable):
         return self.ex_iterable.num_shards
 
 
+def _iterable_chain_has_worker_shifted_order(ex_iterable: "_BaseExamplesIterable") -> bool:
+    """True if the chain contains an iterable whose example order is shifted per worker
+    (`shift_ex_examples_rngs`), which makes global row positions inconsistent across workers."""
+    stack = [ex_iterable]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (BufferShuffledExamplesIterable, RandomlyCyclingMultiSourcesExamplesIterable)):
+            return True
+        if hasattr(node, "ex_iterable"):
+            stack.append(node.ex_iterable)
+        if hasattr(node, "ex_iterables"):
+            stack.extend(node.ex_iterables)
+    return False
+
+
 class TakeExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -2381,12 +2396,16 @@ class TakeExamplesIterable(_BaseExamplesIterable):
         n: int,
         block_sources_order_when_shuffling: bool = True,
         split_when_sharding: bool = True,
+        shard_stride: Optional[tuple[int, int]] = None,
     ):
         super().__init__()
         self.ex_iterable = ex_iterable
         self.n = n
         self.block_sources_order_when_shuffling = block_sources_order_when_shuffling
         self.split_when_sharding = split_when_sharding
+        # When set to (num_shards, index), only the rows at global positions
+        # index, index + num_shards, ... of the first `n` rows are yielded.
+        self.shard_stride = shard_stride
 
     @property
     def iter_arrow(self):
@@ -2403,12 +2422,32 @@ class TakeExamplesIterable(_BaseExamplesIterable):
     def _init_state_dict(self) -> dict:
         self._state_dict = {
             "taken": 0,
+            "position": 0,
             "examples_iterable": self.ex_iterable._init_state_dict(),
             "type": self.__class__.__name__,
         }
         return self._state_dict
 
     def __iter__(self):
+        if self.shard_stride is not None:
+            num_shards, index = self.shard_stride
+            taken = self._state_dict["taken"] if self._state_dict else 0
+            pos = self._state_dict.get("position", 0) if self._state_dict else 0
+            if pos >= self.n:
+                return
+            for key_example in self.ex_iterable:
+                if pos >= self.n:
+                    break
+                keep = pos % num_shards == index
+                pos += 1
+                if self._state_dict:
+                    self._state_dict["position"] = pos
+                if keep:
+                    taken += 1
+                    if self._state_dict:
+                        self._state_dict["taken"] = taken
+                    yield key_example
+            return
         taken = self._state_dict["taken"] if self._state_dict else 0
         if taken >= self.n:
             return
@@ -2422,6 +2461,29 @@ class TakeExamplesIterable(_BaseExamplesIterable):
                 break
 
     def _iter_arrow(self):
+        if self.shard_stride is not None:
+            num_shards, index = self.shard_stride
+            taken = self._state_dict["taken"] if self._state_dict else 0
+            pos = self._state_dict.get("position", 0) if self._state_dict else 0
+            if pos >= self.n:
+                return
+            for key, pa_table in self.ex_iterable.iter_arrow():
+                if pos >= self.n:
+                    break
+                if len(pa_table) == 0:
+                    continue
+                keep_indices = [
+                    i for i in range(len(pa_table)) if pos + i < self.n and (pos + i) % num_shards == index
+                ]
+                pos += len(pa_table)
+                if self._state_dict:
+                    self._state_dict["position"] = pos
+                if keep_indices:
+                    taken += len(keep_indices)
+                    if self._state_dict:
+                        self._state_dict["taken"] = taken
+                    yield key, pa_table.take(keep_indices)
+            return
         taken = self._state_dict["taken"] if self._state_dict else 0
         if taken >= self.n:
             return
@@ -2467,13 +2529,47 @@ class TakeExamplesIterable(_BaseExamplesIterable):
         """Keep only the requested shard."""
         if self.split_when_sharding:
             # With more shards than data sources (e.g. more DataLoader workers than files), only the first
-            # `num_sources` shards get data, so `n` is split among them for the total to stay `n`.
+            # `num_sources` shards get data; the others are not iterated.
             num_sources = min(num_shards, self.num_shards)
+            if not contiguous and num_sources > 1 and not _iterable_chain_has_worker_shifted_order(self.ex_iterable):
+                # Row-level stride sharding: every participating worker reads the shared stream and keeps
+                # the rows at global positions `index`, `index + num_sources`, ... among the first `n`, so
+                # the workers together yield exactly the first `n` rows of the stream, even when data
+                # sources have uneven lengths. With a per-worker quota, a worker whose data sources are
+                # shorter than its quota leaves rows untaken and the total falls short of `n`.
+                if index >= num_sources:
+                    # This shard has no data source: it must not yield anything.
+                    return TakeExamplesIterable(
+                        self.ex_iterable,
+                        n=0,
+                        block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
+                        split_when_sharding=self.split_when_sharding,
+                    )
+                if self.shard_stride is not None:
+                    # Sharding an already strided Take (e.g. split_dataset_by_node after take(), then
+                    # DataLoader workers): compose the strides. Positions kept by the outer stride
+                    # (s1, i1) are i1 + k*s1; keeping every s2-th of those starting at i2 gives global
+                    # positions (i1 + i2*s1) + j*(s1*s2). Both i1 < s1 and index < num_sources hold, so
+                    # the composed offset is a valid position in the composed period.
+                    s1, i1 = self.shard_stride
+                    stride = (s1 * num_sources, i1 + s1 * index)
+                else:
+                    stride = (num_sources, index)
+                return TakeExamplesIterable(
+                    self.ex_iterable,
+                    n=self.n,
+                    block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
+                    split_when_sharding=self.split_when_sharding,
+                    shard_stride=stride,
+                )
             return TakeExamplesIterable(
                 self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous),
                 n=self.split_number(self.n, num_sources)[index] if index < num_sources else 0,
                 block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
                 split_when_sharding=self.split_when_sharding,
+                # With a single data source, shard 0 iterates the whole stream and the other shards are
+                # empty, so an existing row-level stride still applies to the same global positions.
+                shard_stride=self.shard_stride if num_sources == 1 else None,
             )
         else:
             return TakeExamplesIterable(
