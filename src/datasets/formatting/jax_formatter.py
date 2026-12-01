@@ -92,12 +92,12 @@ class JaxFormatter(TensorFormatter[Mapping, "jax.Array", Mapping]):
         default_dtype = {}
 
         if isinstance(value, (np.number, np.ndarray)) and np.issubdtype(value.dtype, np.integer):
-            # the default int precision depends on the jax config
+            # Respect JAX's default integer precision while keeping the source signedness.
             # see https://jax.readthedocs.io/en/latest/notebooks/Common_Gotchas_in_JAX.html#double-64bit-precision
-            if jax.config.jax_enable_x64:
-                default_dtype = {"dtype": jnp.int64}
+            if np.issubdtype(value.dtype, np.unsignedinteger):
+                default_dtype = {"dtype": jnp.uint64 if jax.config.jax_enable_x64 else jnp.uint32}
             else:
-                default_dtype = {"dtype": jnp.int32}
+                default_dtype = {"dtype": jnp.int64 if jax.config.jax_enable_x64 else jnp.int32}
         elif isinstance(value, (np.number, np.ndarray)) and np.issubdtype(value.dtype, np.floating):
             default_dtype = {"dtype": jnp.float32}
 
