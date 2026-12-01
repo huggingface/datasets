@@ -3928,11 +3928,11 @@ class IterableDataset(DatasetInfoMixin):
         >>> ds = load_dataset("cornell-movie-review-data/rotten_tomatoes", split="train", streaming=True)
         >>> ds = ds.filter(lambda x: x["label"] == 0)
         >>> list(ds.take(3))
-        [{'label': 0, 'movie_review': 'simplistic , silly and tedious .'},
+        [{'label': 0, 'text': 'simplistic , silly and tedious .'},
          {'label': 0,
-         'movie_review': "it's so laddish and juvenile , only teenage boys could possibly find it funny ."},
+         'text': "it's so laddish and juvenile , only teenage boys could possibly find it funny ."},
          {'label': 0,
-         'movie_review': 'exploitative and largely devoid of the depth or sophistication that would make watching such a graphic treatment of the crimes bearable .'}]
+         'text': 'exploitative and largely devoid of the depth or sophistication that would make watching such a graphic treatment of the crimes bearable .'}]
         ```
         """
         if isinstance(input_columns, str):

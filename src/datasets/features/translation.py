@@ -70,13 +70,13 @@ class TranslationVariableLanguages:
     >>> # During data generation:
     >>> yield {
     ...         'en': 'the cat',
-    ...         'fr': ['le chat', 'la chatte,']
+    ...         'fr': ['le chat', 'la chatte'],
     ...         'de': 'die katze'
     ... }
     >>> # Tensor returned :
     >>> {
-    ...         'language': ['en', 'de', 'fr', 'fr'],
-    ...         'translation': ['the cat', 'die katze', 'la chatte', 'le chat'],
+    ...         'language': ['de', 'en', 'fr', 'fr'],
+    ...         'translation': ['die katze', 'the cat', 'la chatte', 'le chat'],
     ... }
     ```
     """
