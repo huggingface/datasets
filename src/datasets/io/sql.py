@@ -97,6 +97,12 @@ class SqlDatasetWriter:
         Caller is responsible for opening and closing the SQL connection.
         """
         written = 0
+        if len(self.dataset) == 0:
+            # An empty dataset never enters the batch loop below, so the
+            # underlying pandas writer would never run and e.g.
+            # if_exists="replace" would leave a stale table untouched.
+            written += self._batch_sql((0, index, to_sql_kwargs))
+            return written
 
         if self.num_proc is None or self.num_proc == 1:
             for offset in hf_tqdm(
