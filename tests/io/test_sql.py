@@ -311,3 +311,70 @@ def test_dataset_from_sql_typed_bound_parameters(sql_type, values, explicit, tmp
         # Buffer contents identify the query, independently of the buffer object or representation.
         repeated = read(expected[0])
     assert repeated.to_dict() == datasets[0].to_dict()
+
+
+@require_sqlalchemy
+@pytest.mark.parametrize("kind", ["scalar", "expanding_tuple", "variant", "storage_format"])
+def test_dataset_from_sql_bound_date_type(kind, tmp_path):
+    import sqlalchemy as sa
+    from sqlalchemy.dialects.sqlite import DATETIME
+
+    uri = "sqlite:///" + str(tmp_path / "stamps.db")
+    with contextlib.closing(sqlite3.connect(tmp_path / "stamps.db")) as connection:
+        connection.execute("CREATE TABLE stamps (id INTEGER, stamp TEXT)")
+        connection.execute("INSERT INTO stamps VALUES (1, '2026-01-02'), (2, '2026-01-02 00:00:00.000000')")
+        connection.commit()
+
+    def read(date_only):
+        sql_type = sa.Date() if date_only else sa.DateTime()
+        if kind == "variant":
+            sql_type = sa.String().with_variant(sql_type, "sqlite")
+        elif kind == "storage_format":
+            sql_type = DATETIME(storage_format="%(year)04d-%(month)02d-%(day)02d") if date_only else DATETIME()
+        stamp = datetime(2026, 1, 2)
+        stamps = sa.table("stamps", sa.column("id"), sa.column("stamp"))
+        if kind == "expanding_tuple":
+            bound = sa.bindparam("stamps", [(stamp, 1), (stamp, 2)], type_=sa.types.TupleType(sql_type, sa.Integer()))
+            condition = sa.tuple_(stamps.c.stamp, stamps.c.id).in_(bound)
+        else:
+            condition = stamps.c.stamp == sa.bindparam("stamp", stamp, type_=sql_type)
+        return Dataset.from_sql(sa.select(stamps.c.id).where(condition), uri, cache_dir=tmp_path / "cache")
+
+    first, second = read(date_only=True), read(date_only=False)
+    assert first.to_dict() == {"id": [1]}
+    assert second.to_dict() == {"id": [2]}
+    assert first.cache_files != second.cache_files
+    with patch("datasets.packaged_modules.sql.sql.pd.read_sql", side_effect=AssertionError("cache miss")):
+        assert read(date_only=False).cache_files == second.cache_files
+
+
+@require_sqlalchemy
+@pytest.mark.parametrize("cache_ok", [True, False])
+def test_dataset_from_sql_custom_bind_type(cache_ok, tmp_path):
+    import sqlalchemy as sa
+
+    class Offset(sa.TypeDecorator):
+        impl = sa.Integer
+
+        def __init__(self, offset):
+            super().__init__()
+            self.offset = offset
+
+        def process_bind_param(self, value, dialect):
+            return value + self.offset
+
+    Offset.cache_ok = cache_ok
+
+    def read(offset):
+        bound = sa.bindparam("value", 1, type_=Offset(offset))
+        return Dataset.from_sql(sa.select(bound.label("value")), "sqlite://", cache_dir=tmp_path / "cache")
+
+    first, second = read(2), read(3)
+    assert first.to_dict() == {"value": [3]}
+    assert second.to_dict() == {"value": [4]}
+    assert first.cache_files != second.cache_files
+    if cache_ok:
+        with patch("datasets.packaged_modules.sql.sql.pd.read_sql", side_effect=AssertionError("cache miss")):
+            assert read(2).cache_files == first.cache_files
+    else:
+        assert read(2).cache_files != first.cache_files

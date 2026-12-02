@@ -74,3 +74,20 @@ def test_config_id_raw_sql_unchanged():
     kwargs = {"sql": "SELECT id FROM items WHERE id = ?", "con": "sqlite://", "params": (1,)}
     config = SqlConfig(**kwargs)
     assert config.create_config_id(kwargs) == BuilderConfig.create_config_id(config, kwargs)
+
+
+@require_sqlalchemy
+def test_config_id_does_not_run_bind_processor():
+    import sqlalchemy as sa
+
+    class CustomType(sa.TypeDecorator):
+        impl = sa.Integer
+        cache_ok = True
+
+        def bind_processor(self, dialect):
+            raise AssertionError("the bind processor must only be used during execution")
+
+    query = sa.select(sa.bindparam("value", 1, type_=CustomType()))
+    kwargs = {"sql": query, "con": "sqlite://"}
+    config = SqlConfig(**kwargs)
+    assert config.create_config_id(kwargs) == config.create_config_id(kwargs)
