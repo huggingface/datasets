@@ -413,6 +413,31 @@ def test_hdf5_variable_length_strings(hdf5_file_with_variable_length_strings):
     assert var_bytes[3] == "tiny"
 
 
+@pytest.mark.parametrize(
+    "row_shape, expected_feature",
+    [((2,), List(Value("string"), length=2)), ((1, 2), Array2D(shape=(1, 2), dtype="string"))],
+)
+def test_hdf5_variable_length_string_arrays(tmp_path, row_shape, expected_feature):
+    path = tmp_path / "strings.h5"
+    values = np.array(["café", "", "東京", "longer text"], dtype=object).reshape(2, *row_shape)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("words", data=values, dtype=h5py.string_dtype("utf-8"))
+
+    dataset = load_dataset("hdf5", data_files=str(path), split="train", batch_size=1)
+    assert dataset.features["words"] == expected_feature
+    assert dataset[:]["words"] == values.tolist()
+
+
+def test_hdf5_empty_variable_length_string_arrays(tmp_path):
+    path = tmp_path / "empty_strings.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("words", shape=(2, 3, 0), dtype=h5py.string_dtype("utf-8"))
+
+    dataset = load_dataset("hdf5", data_files=str(path), split="train")
+    assert dataset.features["words"] == List(List(Value("string")), length=3)
+    assert dataset[:]["words"] == [[[], [], []], [[], [], []]]
+
+
 def test_hdf5_different_dtypes(hdf5_file_with_different_dtypes):
     """Test HDF5 loading with various numeric dtypes."""
     dataset = load_dataset("hdf5", data_files=[hdf5_file_with_different_dtypes], split="train")
