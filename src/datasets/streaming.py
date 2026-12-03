@@ -62,7 +62,7 @@ def extend_module_for_streaming(module_path, download_config: Optional[DownloadC
 
     # TODO(QL): always update the module to add subsequent new authentication without removing old ones
     if hasattr(module, "_patched_for_streaming") and module._patched_for_streaming:
-        if isinstance(module._patched_for_streaming, DownloadConfig):
+        if isinstance(module._patched_for_streaming, DownloadConfig) and download_config is not None:
             module._patched_for_streaming.token = download_config.token
             module._patched_for_streaming.storage_options = download_config.storage_options
         return
