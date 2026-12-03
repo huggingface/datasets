@@ -5505,7 +5505,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         """
         from .utils.json import get_json_field_paths_from_feature, json_decode_field
 
-        json_field_paths = get_json_field_paths_from_feature(self.features)
+        json_field_paths = get_json_field_paths_from_feature(self.features, decode_only=True)
 
         def query_to_dict(key: slice) -> dict:
             result = query_table(
@@ -5543,7 +5543,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         ).to_pylist()
         from .utils.json import get_json_field_paths_from_feature, json_decode_field
 
-        for json_field_path in get_json_field_paths_from_feature(self.features):
+        for json_field_path in get_json_field_paths_from_feature(self.features, decode_only=True):
             col, *json_field_subpath = json_field_path
             for row in result:
                 row[col] = json_decode_field(row[col], json_field_subpath)
@@ -5619,7 +5619,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
 
         from .utils.json import get_json_field_paths_from_feature, json_decode_field
 
-        for json_field_path in get_json_field_paths_from_feature(self.features):
+        for json_field_path in get_json_field_paths_from_feature(self.features, decode_only=True):
             col, *json_field_subpath = json_field_path
             df[col] = df[col].apply(partial(json_decode_field, json_field_path=json_field_subpath))
         return df
