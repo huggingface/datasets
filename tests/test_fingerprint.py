@@ -588,3 +588,19 @@ def test_dependency_on_dill():
     # AttributeError: module 'dill._dill' has no attribute 'stack'
     hasher = Hasher()
     hasher.update(lambda x: x)
+
+
+def test_map_cache_respects_features_column_order(tmp_path):
+    path = tmp_path / "dataset"
+    datasets.Dataset.from_dict({"a": [1], "b": [2]}).save_to_disk(path)
+    dataset = datasets.Dataset.load_from_disk(path)
+
+    def identity(row):
+        return row
+
+    first_features = datasets.Features({"a": datasets.Value("int64"), "b": datasets.Value("int64")})
+    second_features = datasets.Features({"b": datasets.Value("int64"), "a": datasets.Value("int64")})
+    dataset.map(identity, features=first_features)
+    result = dataset.map(identity, features=second_features)
+
+    assert result.column_names == ["b", "a"]
