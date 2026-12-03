@@ -2087,11 +2087,11 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
         >>> ds = load_dataset("cornell-movie-review-data/rotten_tomatoes", streaming=True)
         >>> ds = ds.filter(lambda x: x["label"] == 0)
         >>> list(ds["train"].take(3))
-        [{'label': 0, 'text': 'Review: simplistic , silly and tedious .'},
+        [{'label': 0, 'text': 'simplistic , silly and tedious .'},
          {'label': 0,
-         'text': "Review: it's so laddish and juvenile , only teenage boys could possibly find it funny ."},
+         'text': "it's so laddish and juvenile , only teenage boys could possibly find it funny ."},
          {'label': 0,
-         'text': 'Review: exploitative and largely devoid of the depth or sophistication that would make watching such a graphic treatment of the crimes bearable .'}]
+         'text': 'exploitative and largely devoid of the depth or sophistication that would make watching such a graphic treatment of the crimes bearable .'}]
         ```
         """
         return IterableDatasetDict(
