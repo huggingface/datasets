@@ -8,7 +8,7 @@ If you have not run a Job before, start with the [Jobs quickstart](https://huggi
 
 ## What changes in a Job
 
-🤗 Datasets works the same in a Job as on your machine: [`load_dataset`], [`~Dataset.map`], [`~Dataset.filter`] and [`~Dataset.push_to_hub`] are the same calls. What changes is the environment around them: how data gets into the Job, where it is while the Job runs (a local disk that is deleted when the Job ends), how results get out, and how many CPUs, GPUs and how much memory the Job has. [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets) in the Hub documentation covers each of these for Jobs in general. This guide shows the patterns that are specific to 🤗 Datasets.
+🤗 Datasets works the same in a Job as on your machine: [`load_dataset`], [`~Dataset.map`], [`~Dataset.filter`] and [`~Dataset.push_to_hub`] are the same calls (inside a Job, [`~Dataset.push_to_hub`] automatically adds the `hf_jobs` tag to the dataset card). What changes is the environment around them: how data gets into the Job, where it is while the Job runs (a local disk that is deleted when the Job ends), how results get out, and how many CPUs, GPUs and how much memory the Job has. [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets) in the Hub documentation covers each of these for Jobs in general. This guide shows the patterns that are specific to 🤗 Datasets.
 
 ## Run a script on a larger machine
 
@@ -49,7 +49,7 @@ hf jobs uv run --flavor cpu-upgrade --timeout 1h --secrets HF_TOKEN -- \
 ```
 
 > [!TIP]
-> Inside a Job, `os.cpu_count()` returns the CPUs of the host machine (64 on `cpu-upgrade`), not of the Job (8), and too many processes make [`~Dataset.map`] slower. Jobs set `CPU_CORES` to the right number, so use it for `num_proc`. `hf jobs hardware` lists the CPUs, memory, disk and GPUs of each flavor.
+> Jobs set `CPU_CORES` and `PYTHON_CPU_COUNT` to the flavor's allocated CPUs (see [built-in environment variables](https://huggingface.co/docs/hub/jobs-configuration#built-in-environment-variables)). On Python 3.13+, `os.cpu_count()` picks up `PYTHON_CPU_COUNT` automatically; on Python 3.12 and earlier, it reports the container host's CPUs instead, so reading `CPU_CORES` keeps `num_proc` matched to your flavor on any Python version. `hf jobs hardware` lists the CPUs, memory, disk and GPUs of each flavor.
 
 ## Use GPUs in `map`
 
