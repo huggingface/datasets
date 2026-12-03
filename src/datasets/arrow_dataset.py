@@ -4740,6 +4740,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
          'text': 'if you sometimes like to go to the movies to have fun , wasabi is a good place to start .'}]
         ```
         """
+        if n < 0:
+            raise ValueError(f"Number of elements to skip must be non-negative, but got {n}.")
         return self.select(range(n, len(self)))
 
     def repeat(self, num_times: int) -> "Dataset":
