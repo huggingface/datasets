@@ -1,4 +1,5 @@
 import unittest
+from io import StringIO
 from unittest.mock import patch
 
 import pytest
@@ -92,6 +93,28 @@ class TestTqdmUtils(unittest.TestCase):
         captured = self.capsys.readouterr()
         self.assertEqual(captured.out, "")
         self.assertEqual(captured.err, "")
+
+    @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
+    def test_tqdm_disabled_overrides_positional_disable(self) -> None:
+        """Test globally disabled progress bars override positional `disable=False`."""
+        disable_progress_bars()
+        for _ in tqdm(range(10), None, 10, True, None, None, 0.1, 10, None, None, False):
+            pass
+
+        captured = self.capsys.readouterr()
+        self.assertEqual(captured.out, "")
+        self.assertEqual(captured.err, "")
+
+    @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
+    def test_tqdm_position_force_enables_positional_disable_none(self) -> None:
+        """Test TQDM_POSITION force-enables a positional `disable=None`."""
+        enable_progress_bars()
+        output = StringIO()
+        with patch.dict("os.environ", {"TQDM_POSITION": "-1"}):
+            for _ in tqdm(range(10), None, 10, True, output, None, 0.1, 10, None, None, None):
+                pass
+
+        self.assertIn("10/10", output.getvalue())
 
     @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
     def test_tqdm_can_be_disabled_when_globally_enabled(self) -> None:
