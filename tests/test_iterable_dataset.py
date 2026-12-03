@@ -1627,6 +1627,117 @@ def test_skip_and_take_examples_iterable_with_more_shards_than_sources(
     assert num_examples == (count if ex_iterable_cls is TakeExamplesIterable else total - count)
 
 
+def generate_examples_offset_fn(start, length):
+    if isinstance(start, int):
+        start, length = [start], [length]
+    for start_i, length_i in zip(start, length):
+        for i in range(length_i):
+            yield str(start_i + i), {"id": start_i + i}
+
+
+def test_take_examples_iterable_uneven_sources_stride_sharding():
+    # https://github.com/huggingface/datasets/issues/9319
+    # take() must yield the first n examples of the stream even when the data
+    # sources have uneven lengths and the iterable is sharded across DataLoader
+    # workers (contiguous=False).
+    sources_lengths, count = [1, 10], 6
+    base_ex_iterable = ExamplesIterable(generate_examples_uneven_sources_fn, {"sources_lengths": sources_lengths})
+    take_ex_iterable = TakeExamplesIterable(base_ex_iterable, n=count)
+    expected = list(take_ex_iterable)
+    assert len(expected) == count
+    num_shards = 2
+    sharded = [
+        example
+        for index in range(num_shards)
+        for example in take_ex_iterable.shard_data_sources(num_shards, index, contiguous=False)
+    ]
+    assert sorted(key for key, _ in sharded) == sorted(key for key, _ in expected)
+
+
+def generate_examples_uneven_sources_fn(sources_lengths):
+    for shard, length in enumerate(sources_lengths):
+        for i in range(length):
+            yield f"{shard}_{i}", {"shard": shard, "i": i}
+
+
+@require_torch
+def test_take_examples_iterable_uneven_sources_torch_dataloader():
+    from torch.utils.data import DataLoader
+
+    dataset = IterableDataset(
+        ExamplesIterable(
+            generate_examples_offset_fn,
+            {"start": [0, 100], "length": [1, 10]},
+        )
+    )
+    dataset = dataset.take(6)
+    dataloader = DataLoader(dataset, batch_size=None, num_workers=2)
+    result = list(dataloader)
+    assert len(result) == 6
+    assert {x["id"] for x in result} == {0, 100, 101, 102, 103, 104}
+
+
+def test_take_examples_iterable_shard_stride_resume():
+    count, num_shards = 10, 2
+    base_ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": ["0.txt", "1.txt"], "n": 10})
+    take_ex_iterable = TakeExamplesIterable(base_ex_iterable, n=count)
+    full = list(take_ex_iterable)
+    for index in range(num_shards):
+        sharded = take_ex_iterable.shard_data_sources(num_shards, index, contiguous=False)
+        sharded._init_state_dict()
+        # read the first example, then resume from the state dict
+        it = iter(sharded)
+        first = next(it)
+        state_dict = sharded._state_dict
+        resumed = take_ex_iterable.shard_data_sources(num_shards, index, contiguous=False)
+        resumed.load_state_dict(state_dict)
+        rest = list(resumed)
+        expected_shard = [key_example for pos, key_example in enumerate(full) if pos % num_shards == index]
+        assert [first] + rest == expected_shard
+
+
+def test_take_examples_iterable_shuffle_keeps_quota_split():
+    # With a buffer shuffle below take(), the example order differs per worker, so global
+    # positions are inconsistent across workers and the per-worker quota split must be kept.
+    total, count = 10, 4
+    base_ex_iterable = ExamplesIterable(generate_examples_fn, {"n": total})
+    shuffled = BufferShuffledExamplesIterable(base_ex_iterable, buffer_size=total, generator=np.random.default_rng(42))
+    take_ex_iterable = TakeExamplesIterable(shuffled, n=count)
+    sharded = take_ex_iterable.shard_data_sources(2, 0, contiguous=False)
+    assert sharded.shard_stride is None
+    assert sharded.n == count
+
+
+def test_take_examples_iterable_composed_stride_two_level_sharding():
+    # take() -> split_dataset_by_node -> DataLoader workers: the worker sharding must compose
+    # with the rank stride instead of dropping it (which duplicated every row across ranks).
+    per_source, count = 8, 8
+    base_ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": ["0.txt", "1.txt"], "n": per_source})
+    take_ex_iterable = TakeExamplesIterable(base_ex_iterable, n=count)
+    expected = sorted(take_ex_iterable)
+    seen = []
+    for rank in range(2):
+        rank_sharded = take_ex_iterable.shard_data_sources(2, rank, contiguous=False)
+        for worker in range(2):
+            worker_sharded = rank_sharded.shard_data_sources(2, worker, contiguous=False)
+            seen.extend(worker_sharded)
+    assert sorted(seen) == expected
+    assert len(seen) == count
+
+
+@require_torch
+def test_take_examples_iterable_split_by_node_torch_dataloader():
+    from torch.utils.data import DataLoader
+
+    dataset = IterableDataset(ExamplesIterable(generate_examples_fn, {"n": 16})).take(8)
+    results = []
+    for rank in range(2):
+        rank_dataset = split_dataset_by_node(dataset, rank=rank, world_size=2)
+        results.extend(list(DataLoader(rank_dataset, batch_size=None, num_workers=2)))
+    assert len(results) == 8
+    assert {x["id"] for x in results} == set(range(8))
+
+
 def test_step_examples_iterable():
     total, step, offset = 10, 2, 1
     base_ex_iterable = ExamplesIterable(generate_examples_fn, {"n": total})
