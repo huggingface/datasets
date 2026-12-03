@@ -280,6 +280,8 @@ def complex_data_dir(tmp_path):
         (["train.arrow"], "arrow", {}),
         (["train.txt"], "text", {}),
         (["uppercase.TXT"], "text", {}),
+        (["sub-01.csv"], "csv", {}),
+        (["sub-01.edf"], None, {}),
         (["unsupported.ext"], None, {}),
         ([""], None, {}),
     ],
@@ -288,6 +290,14 @@ def test_infer_module_for_data_files(data_files, expected_module, expected_build
     module, builder_kwargs = infer_module_for_data_files_list(data_files)
     assert module == expected_module
     assert builder_kwargs == expected_builder_kwargs
+
+
+def test_infer_module_for_bids_checks_each_root_once(tmp_path, monkeypatch):
+    files = [str(tmp_path / f"sub-0{i}" / "eeg" / f"sub-0{i}_task-rest_eeg.edf") for i in (1, 2)]
+    roots = []
+    monkeypatch.setattr(datasets.load, "_is_bids_dataset", lambda root, **kwargs: roots.append(root) or True)
+    assert infer_module_for_data_files_list(files)[0] == "bids"
+    assert roots == [str(tmp_path)]  # dataset_description.json is read once per root, not per file
 
 
 @pytest.mark.parametrize(
@@ -684,6 +694,43 @@ class ModuleFactoryTest(TestCase):
                 )
                 module_factory_result = factory.get_module()
                 assert importlib.import_module(module_factory_result.module_path) is not None
+
+
+@pytest.mark.parametrize(
+    "module,filename,configs",
+    [("bids", "sub-01/eeg/sub-01_task-rest_eeg.edf", {"curated"}), ("csv", "data.csv", {"curated", "default"})],
+)
+def test_hub_module_factory_exported_infos(tmp_path, monkeypatch, module, filename, configs):
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "---\nconfigs:\n- config_name: curated\ndataset_info:\n"
+        "  config_name: curated\n  description: Card metadata\n---\n"
+    )
+    data_file = tmp_path / filename
+    data_file.parent.mkdir(parents=True, exist_ok=True)
+    data_file.touch()
+    (tmp_path / "dataset_description.json").write_text('{"BIDSVersion": "1.9.0"}')
+    monkeypatch.setattr(datasets.config, "USE_PARQUET_EXPORT", True)
+    monkeypatch.setattr("datasets.load.HfApi.hf_hub_download", lambda *args, **kwargs: str(readme))
+    monkeypatch.setattr("datasets.load.get_data_patterns", lambda *args, **kwargs: {"train": [str(data_file)]})
+
+    def missing_metadata(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr("datasets.load.cached_path", missing_metadata)
+    monkeypatch.setattr(
+        "datasets.load._dataset_viewer.get_exported_dataset_infos",
+        lambda **kwargs: {
+            "default": {
+                "features": {"image": {"_type": "Image"}},
+                "splits": {"train": {"name": "train", "num_examples": 450}},
+            }
+        },
+    )
+    result = HubDatasetModuleFactory("test/bids", commit_hash="main", use_exported_dataset_infos=True).get_module()
+    assert result.module_path.endswith(module)
+    assert result.dataset_infos.keys() == configs
+    assert result.dataset_infos["curated"].description == "Card metadata"
 
 
 @pytest.mark.parametrize(

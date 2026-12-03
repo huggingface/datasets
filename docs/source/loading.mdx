@@ -448,6 +448,21 @@ You can also load only specific columns:
 
 FASTA files with various extensions are supported: `.fa`, `.fasta`, `.fna` (nucleic acid), `.ffn` (nucleotide of gene regions), `.faa` (amino acid), and `.frn` (non-coding RNA). Compressed files (gzip, bzip2, xz) are automatically detected and decompressed.
 
+### BIDS
+
+Install `datasets[bids]` to load [BIDS](https://bids-specification.readthedocs.io/) recordings. Each row contains BIDS entities, participant data and inherited JSON metadata, plus a [`Biosignal`] decoded by MNE or a [`Nifti`] image. NIfTI decoding requires `nibabel`.
+
+Automatic discovery requires recordings under `sub-*` and a root `dataset_description.json` with a nonempty `BIDSVersion`. Load a partial tree with `load_dataset("bids", data_dir="path/to/bids")`.
+
+```py
+>>> from datasets import load_dataset
+>>> ds = load_dataset("EEGDash/nm000290", subjects="P01", split="train", streaming=True)
+>>> for row in ds.take(3).decode(num_threads=2):
+...     print(row["task"], row["biosignal"].info["sfreq"])
+```
+
+Use `decode=False` to read metadata and paths without downloading recordings. Decoding caches the selected EDF or BDF and its sidecars, or the recording directory for formats with companion or split files. For a full pass, set `decode_num_threads` when loading to prefetch recordings.
+
 ## Remote files
 
 If you have remote files likely stored as a `csv`, `json`, `txt`, `parquet` or any supported format, the [`load_dataset`] function can load load them if you specify their remote paths:
