@@ -135,6 +135,60 @@ def test_map_nested_num_proc(iterable_length, num_proc, expected_num_proc):
 
 
 class TempSeedTest(TestCase):
+    def test_tensorflow_graph_mode_does_not_change_random_state(self):
+        from types import ModuleType, SimpleNamespace
+
+        import datasets.utils.py_utils as py_utils
+
+        original_generator = object()
+        global_generator = {"value": original_generator}
+
+        class Generator:
+            @staticmethod
+            def from_seed(seed):
+                return object()
+
+        tf_module = ModuleType("tensorflow")
+        tf_module.__path__ = []
+        tf_module.random = SimpleNamespace(
+            get_global_generator=lambda: global_generator["value"],
+            Generator=Generator,
+            set_global_generator=lambda generator: global_generator.update(value=generator),
+        )
+        tf_module.executing_eagerly = lambda: False
+        python_module = ModuleType("tensorflow.python")
+        python_module.__path__ = []
+        eager_module = ModuleType("tensorflow.python.eager")
+        eager_module.__path__ = []
+        context_module = ModuleType("tensorflow.python.eager.context")
+        tf_module.python = python_module
+        python_module.eager = eager_module
+        eager_module.context = context_module
+
+        modules = {
+            "tensorflow": tf_module,
+            "tensorflow.python": python_module,
+            "tensorflow.python.eager": eager_module,
+            "tensorflow.python.eager.context": context_module,
+        }
+        np_state = np.random.get_state()
+        try:
+            with (
+                patch.object(py_utils.config, "TF_AVAILABLE", True),
+                patch.dict("sys.modules", modules),
+                pytest.raises(ValueError, match="only available in eager mode"),
+            ):
+                with temp_seed(42, set_tensorflow=True):
+                    pass
+
+            after_state = np.random.get_state()
+            self.assertEqual(after_state[0], np_state[0])
+            np.testing.assert_array_equal(after_state[1], np_state[1])
+            self.assertEqual(after_state[2:], np_state[2:])
+            self.assertIs(global_generator["value"], original_generator)
+        finally:
+            np.random.set_state(np_state)
+
     @require_tf
     def test_tensorflow(self):
         import tensorflow as tf

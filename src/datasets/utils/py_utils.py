@@ -242,6 +242,12 @@ def temporary_assignment(obj, attr, value):
 @contextmanager
 def temp_seed(seed: int, set_pytorch=False, set_tensorflow=False):
     """Temporarily set the random seed. This works for python numpy, pytorch and tensorflow."""
+    if set_tensorflow and config.TF_AVAILABLE:
+        import tensorflow as tf
+
+        if not tf.executing_eagerly():
+            raise ValueError("Setting random seed for TensorFlow is only available in eager mode")
+
     np_state = np.random.get_state()
     np.random.seed(seed)
 
@@ -262,9 +268,6 @@ def temp_seed(seed: int, set_pytorch=False, set_tensorflow=False):
         tf_state = tf.random.get_global_generator()
         temp_gen = tf.random.Generator.from_seed(seed)
         tf.random.set_global_generator(temp_gen)
-
-        if not tf.executing_eagerly():
-            raise ValueError("Setting random seed for TensorFlow is only available in eager mode")
 
         tf_context = tfpycontext.context()  # eager mode context
         tf_seed = tf_context._seed
