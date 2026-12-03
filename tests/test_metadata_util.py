@@ -276,6 +276,13 @@ def test_metadata_configs_incorrect_yaml():
             _ = MetadataConfigs.from_dataset_card_data(dataset_card_data)
 
 
+@pytest.mark.parametrize("config_name", [7, None])
+def test_metadata_configs_reject_non_string_config_names(config_name):
+    dataset_card_data = DatasetCardData(configs=[{"config_name": config_name}])
+    with pytest.raises(ValueError, match="string name of a config"):
+        MetadataConfigs.from_dataset_card_data(dataset_card_data)
+
+
 def test_split_order_in_metadata_configs_from_exported_parquet_files_and_dataset_infos():
     exported_parquet_files = [
         {
