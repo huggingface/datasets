@@ -958,7 +958,7 @@ def xopen(file: str, mode="r", *args, download_config: Optional[DownloadConfig] 
     if is_local_path(main_hop):
         # ignore fsspec-specific kwargs
         kwargs.pop("block_size", None)
-        return open(main_hop, mode, *args, **kwargs)
+        return open(file_str, mode, *args, **kwargs)
     # add headers and cookies for authentication on the HF Hub and for Google Drive
     file, storage_options = _prepare_path_and_storage_options(file_str, download_config=download_config)
     kwargs = {**kwargs, **(storage_options or {})}
@@ -1097,7 +1097,7 @@ class xPath(type(Path())):
         path_str = super().__str__()
         main_hop, *rest_hops = path_str.split("::")
         if is_local_path(main_hop):
-            return main_hop
+            return path_str
         path_as_posix = path_str.replace("\\", "/")
         path_as_posix = SINGLE_SLASH_AFTER_PROTOCOL_PATTERN.sub("://", path_as_posix)
         path_as_posix += "//" if path_as_posix.endswith(":") else ""  # Add slashes to root of the protocol

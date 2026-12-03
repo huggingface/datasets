@@ -486,6 +486,18 @@ def test_xopen_local(text_path):
         assert list(f) == list(expected_file)
 
 
+def test_xopen_local_path_containing_double_colon(tmp_path):
+    prefix_file = tmp_path / "records"
+    requested_file = tmp_path / "records::part.csv"
+    prefix_file.write_bytes(b"wrong-prefix\n")
+    requested_file.write_bytes(b"expected-file\n")
+
+    with xopen(str(requested_file), "rb") as f:
+        assert f.read() == b"expected-file\n"
+    with xPath(requested_file).open("rb") as f:
+        assert f.read() == b"expected-file\n"
+
+
 @pytest.mark.integration
 def test_xopen_remote():
     with xopen(TEST_URL, "r", encoding="utf-8") as f:
