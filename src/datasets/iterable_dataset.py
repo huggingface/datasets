@@ -119,6 +119,10 @@ def _rename_columns_fn(example: Union[dict, pa.Table], column_mapping: dict[str,
 def add_column_fn(example: dict, idx: int, name: str, column: list[dict]):
     if name in example:
         raise ValueError(f"Error when adding {name}: column {name} is already in the dataset.")
+    if idx >= len(column):
+        raise ValueError(
+            f"Error when adding {name}: the column has only {len(column)} values for a dataset with more rows."
+        )
     return {name: column[idx]}
 
 
@@ -2412,14 +2416,11 @@ class TakeExamplesIterable(_BaseExamplesIterable):
         taken = self._state_dict["taken"] if self._state_dict else 0
         if taken >= self.n:
             return
-        for key_example in self.ex_iterable:
-            if taken + 1 <= self.n:
-                taken += 1
-                if self._state_dict:
-                    self._state_dict["taken"] = taken
-                yield key_example
-            else:
-                break
+        for key_example in islice(self.ex_iterable, self.n - taken):
+            taken += 1
+            if self._state_dict:
+                self._state_dict["taken"] = taken
+            yield key_example
 
     def _iter_arrow(self):
         taken = self._state_dict["taken"] if self._state_dict else 0
