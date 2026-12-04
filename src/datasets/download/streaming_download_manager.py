@@ -127,7 +127,10 @@ class StreamingDownloadManager:
         protocol = _get_extraction_protocol(urlpath, download_config=self.download_config)
         path = urlpath.split("::")[0]
         extension = _get_path_extension(path)
-        if extension in ["tgz", "tar"] or path.endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+        path_without_query_or_fragment = path.split("?", 1)[0].split("#", 1)[0]
+        if extension in ["tgz", "tar"] or path_without_query_or_fragment.endswith(
+            (".tar.gz", ".tar.bz2", ".tar.xz")
+        ):
             raise NotImplementedError(
                 f"Extraction protocol for TAR archives like '{urlpath}' is not implemented in streaming mode. "
                 f"Please use `dl_manager.iter_archive` instead.\n\n"
