@@ -1,4 +1,5 @@
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -9,7 +10,9 @@ import datasets
 import datasets.config
 from datasets.builder import Key
 from datasets.features.features import require_storage_cast
+from datasets.fingerprint import Hasher, generate_random_fingerprint
 from datasets.table import table_cast
+from datasets.utils.py_utils import map_nested
 
 
 if TYPE_CHECKING:
@@ -19,6 +22,55 @@ if TYPE_CHECKING:
 
 
 logger = datasets.utils.logging.get_logger(__name__)
+
+
+def _bind_type_key(sql_type, dialect):
+    from sqlalchemy import types
+    from sqlalchemy.sql.type_api import NO_CACHE
+
+    def normalize(key):
+        if key is NO_CACHE:
+            raise TypeError("SQLAlchemy type has no cache key")
+        if isinstance(key, tuple):
+            key = tuple(normalize(part) for part in key)
+            # SQLAlchemy collects constructor arguments in a set. Canonicalize their order.
+            if (
+                key
+                and isinstance(key[0], type)
+                and all(isinstance(part, tuple) and len(part) == 2 and isinstance(part[0], str) for part in key[1:])
+            ):
+                return key[0], dict(key[1:])
+        return key
+
+    def static_key(sql_type):
+        cls = type(sql_type)
+        if isinstance(sql_type, (types.TypeDecorator, types.UserDefinedType)) or not cls.__module__.startswith(
+            "sqlalchemy."
+        ):
+            if cls.__dict__.get("cache_ok") is not True:
+                raise TypeError("Custom SQLAlchemy type has no stable cache key")
+        key = sql_type._static_cache_key
+        hash(key)  # Reject keys that SQLAlchemy itself cannot use for caching.
+        return normalize(key)
+
+    declared_key = static_key(sql_type)
+    impl = sql_type.dialect_impl(dialect)
+    if isinstance(sql_type, types.TupleType):
+        # The compiler dispatches expanding tuple processors from the declared element types.
+        children = sql_type.types
+    elif isinstance(impl, types.ARRAY):
+        children = (impl.item_type,)
+    elif isinstance(impl, types.TypeDecorator):
+        children = (impl.impl,)
+    else:
+        children = ()
+    return (
+        declared_key,
+        static_key(impl),
+        # SQLite's date/time storage format is absent from its static type key.
+        getattr(impl, "_storage_format", None),
+        tuple(_bind_type_key(child, dialect) for child in children),
+    )
 
 
 @dataclass
@@ -48,7 +100,7 @@ class SqlConfig(datasets.BuilderConfig):
         custom_features: Optional[datasets.Features] = None,
     ) -> str:
         config_kwargs = config_kwargs.copy()
-        # We need to stringify the Selectable object to make its hash deterministic
+        # Compile Selectable objects to make their hash independent of SQLAlchemy object identities.
 
         # The process of stringifying is explained here: http://docs.sqlalchemy.org/en/latest/faq/sqlexpressions.html
         sql = config_kwargs["sql"]
@@ -58,8 +110,43 @@ class SqlConfig(datasets.BuilderConfig):
 
                 if isinstance(sql, sqlalchemy.sql.Selectable):
                     engine = sqlalchemy.create_engine(config_kwargs["con"].split("://")[0] + "://")
-                    sql_str = str(sql.compile(dialect=engine.dialect))
-                    config_kwargs["sql"] = sql_str
+                    compiled = sql.compile(dialect=engine.dialect)
+                    # Effective compiled parameters include explicit overrides; don't hash them twice.
+                    params = config_kwargs.pop("params", None)
+                    params = params if isinstance(params, Mapping) else {}
+                    if any(
+                        bind.callable and bind.key not in params and name not in params
+                        for bind, name in compiled.bind_names.items()
+                    ):
+                        # Callable values are only known at execution time. Avoid reusing their cache
+                        # rather than evaluating them here and again when executing the query.
+                        sql_params = generate_random_fingerprint()
+                    else:
+                        try:
+                            # The same Python values can produce different DBAPI values for different types.
+                            bind_types = (
+                                Hasher.hash(
+                                    tuple(
+                                        (name, _bind_type_key(bind.type, engine.dialect))
+                                        for bind, name in compiled.bind_names.items()
+                                    )
+                                )
+                                if compiled.bind_names
+                                else None
+                            )
+                        except Exception:
+                            # Fall back to a cache miss if type behavior cannot be fingerprinted safely.
+                            sql_params = generate_random_fingerprint()
+                        else:
+                            # DBAPI binary buffers have the same contents as bytes but aren't picklable.
+                            sql_params = map_nested(
+                                lambda value: value.tobytes() if isinstance(value, memoryview) else value,
+                                compiled.construct_params(params=params) if params else compiled.params,
+                                map_tuple=True,
+                            )
+                            if bind_types is not None:
+                                sql_params = (sql_params, bind_types)
+                    config_kwargs["sql"] = (str(compiled), sql_params)
                 else:
                     raise TypeError(
                         f"Supported types for 'sql' are string and sqlalchemy.sql.Selectable but got {type(sql)}: {sql}"
