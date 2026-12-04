@@ -2416,14 +2416,11 @@ class TakeExamplesIterable(_BaseExamplesIterable):
         taken = self._state_dict["taken"] if self._state_dict else 0
         if taken >= self.n:
             return
-        for key_example in self.ex_iterable:
-            if taken + 1 <= self.n:
-                taken += 1
-                if self._state_dict:
-                    self._state_dict["taken"] = taken
-                yield key_example
-            else:
-                break
+        for key_example in islice(self.ex_iterable, self.n - taken):
+            taken += 1
+            if self._state_dict:
+                self._state_dict["taken"] = taken
+            yield key_example
 
     def _iter_arrow(self):
         taken = self._state_dict["taken"] if self._state_dict else 0
