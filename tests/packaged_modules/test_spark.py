@@ -55,6 +55,27 @@ def test_repartition_df_if_needed():
 
 @require_not_windows
 @require_dill_gt_0_3_2
+def test_prepare_with_working_dir(tmp_path):
+    spark = pyspark.sql.SparkSession.builder.master("local[*]").appName("pyspark").getOrCreate()
+    df = spark.range(100).repartition(2)
+    working_dir = tmp_path / "working_dir"
+    working_dir.mkdir()
+    spark_builder = Spark(df, cache_dir=str(tmp_path / "cache"), working_dir=str(working_dir))
+    # Small Arrow batches and max_shard_size make every task write several shards
+    spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "10")
+    try:
+        spark_builder.download_and_prepare(max_shard_size=100)
+    finally:
+        spark.conf.unset("spark.sql.execution.arrow.maxRecordsPerBatch")
+    dataset = spark_builder.as_dataset(split="train")
+    assert len(dataset.cache_files) > 2
+    assert sorted(dataset["id"]) == list(range(100))
+    # Every shard was moved out of the working directory
+    assert list(working_dir.iterdir()) == []
+
+
+@require_not_windows
+@require_dill_gt_0_3_2
 def test_generate_iterable_examples():
     spark = pyspark.sql.SparkSession.builder.master("local[*]").appName("pyspark").getOrCreate()
     df = spark.range(10).repartition(2)
