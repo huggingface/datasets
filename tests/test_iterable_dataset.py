@@ -1505,6 +1505,48 @@ def test_map_async():
 
 
 @pytest.mark.parametrize("batched", [False, True])
+def test_map_async_stop_early_cancels_tasks(batched):
+    """Stopping an async map early must not leave pending tasks nor a dangling event loop behind.
+
+    A "break" in the consumer closes the iterator with a GeneratorExit; tasks that are not canceled then get
+    garbage collected while still pending, which makes asyncio log one "Task was destroyed but it is pending!"
+    error per task, and the event loop they were created on is never closed.
+    """
+    dset = Dataset.from_dict({"x": range(200)}).to_iterable_dataset()
+
+    if batched:
+
+        async def f(batch):
+            if min(batch["x"]) >= 3:  # only the first batch is meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": [1] * len(batch["x"])}
+
+    else:
+
+        async def f(example):
+            if example["x"] >= 3:  # only the first examples are meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": 1}
+
+    dset = dset.map(f, batched=batched, batch_size=4)
+    ex_iterable = dset._ex_iterable
+
+    iterator = iter(dset)
+    for _ in range(3):
+        next(iterator)
+
+    loops_and_tasks = list(ex_iterable._owned_loops_and_tasks)
+    pending_before = sum(1 for _, tasks in loops_and_tasks for task in tasks if not task.done())
+    assert pending_before > 0
+
+    iterator.close()
+
+    assert ex_iterable._owned_loops_and_tasks == []
+    assert all(task.done() for _, tasks in loops_and_tasks for task in tasks)
+    assert all(loop.is_closed() for loop, _ in loops_and_tasks)
+
+
+@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("use_arrow", [False, True])
 @pytest.mark.parametrize("max_concurrency", [2, 1000])
 @pytest.mark.parametrize("wrapper", [lambda function: function, _wrap_async])

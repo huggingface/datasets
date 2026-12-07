@@ -1393,6 +1393,37 @@ def _table_output_to_arrow(output) -> pa.Table:
     return output
 
 
+def _shutdown_async_map_tasks(
+    loop: asyncio.AbstractEventLoop, tasks: list[asyncio.Task], *, owned_loop: bool = False
+) -> None:
+    """Cancel the tasks still in flight from an async map, and close the event loop if we created it.
+
+    This must run whenever the iterator stops for any reason: an exception, a KeyboardInterrupt, or a simple
+    "break"/"return" in the consumer. The last case closes the generator with a GeneratorExit (a BaseException that
+    is neither an Exception nor a KeyboardInterrupt), and asyncio then logs one
+    "Task was destroyed but it is pending!" error per leftover task when they are garbage collected.
+    """
+    pending = [task for task in tasks if not task.done()]
+    tasks.clear()
+    if pending:
+        logger.debug(f"Canceling {len(pending)} async tasks.")
+        for task in pending:
+            task.cancel(msg="End of async iteration")
+        # A canceled task only becomes done once the loop runs it again, and it keeps its resources (and the ones
+        # held by the sub-tasks it awaits) alive until then. "is_running" covers the case where the consumer
+        # abandoned the iterator from inside the loop itself: the tasks cannot be drained here, so leave the loop
+        # to whoever runs it.
+        if not loop.is_running():
+            try:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Tasks canceled.")
+    # One event loop is created per async iteration: closing it keeps its resources (epoll fd, threads) from
+    # leaking for the lifetime of the dataset object.
+    if owned_loop and not loop.is_running() and not loop.is_closed():
+        loop.close()
+
+
 class MappedExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -1604,13 +1635,17 @@ class MappedExamplesIterable(_BaseExamplesIterable):
 
         tasks: list[asyncio.Task] = []
         if inspect.iscoroutinefunction(self.function):
+            owned_loop = False
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = asyncio.new_event_loop()
-            self._owned_loops_and_tasks.append((loop, tasks))
+                owned_loop = True
+            owned_loop_and_tasks = (loop, tasks)
+            self._owned_loops_and_tasks.append(owned_loop_and_tasks)
         else:
             loop = None
+            owned_loop_and_tasks = None
 
         def iter_outputs():
             nonlocal tasks, loop
@@ -1683,16 +1718,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                     num_examples_to_skip -= 1
                     continue
                 yield key, transformed_example
-        except (Exception, KeyboardInterrupt):
-            if loop:
-                logger.debug(f"Canceling {len(tasks)} async tasks.")
-                for task in tasks:
-                    task.cancel(msg="KeyboardInterrupt")
-                try:
-                    loop.run_until_complete(asyncio.gather(*tasks))
-                except (asyncio.CancelledError, ValueError):
-                    logger.debug("Tasks canceled.")
-            raise
+        finally:
+            # "finally" and not "except (Exception, KeyboardInterrupt)": the generator also ends on a GeneratorExit
+            # when the consumer stops early ("break", "return", garbage collection), which must not leave tasks
+            # pending forever.
+            if loop is not None:
+                _shutdown_async_map_tasks(loop, tasks, owned_loop=owned_loop)
+                for i, entry in enumerate(self._owned_loops_and_tasks):
+                    if entry is owned_loop_and_tasks:
+                        del self._owned_loops_and_tasks[i]
+                        break
 
     def _iter_arrow(self, max_chunksize: Optional[int] = None) -> Iterator[tuple[Key, pa.Table]]:
         formatter: TableFormatter = get_formatter(self.formatting.format_type) if self.formatting else ArrowFormatter()
