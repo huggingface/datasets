@@ -115,3 +115,21 @@ def test_dataset_to_sql_preserves_nullable_int(dtype, big, tmp_path, set_sqlalch
     with contextlib.closing(sqlite3.connect(output_sqlite_path)) as con:
         rows = con.execute("SELECT a, typeof(a) FROM dataset").fetchall()
     assert rows == [(big, "integer"), (None, "null"), (5, "integer")]
+
+
+@require_sqlalchemy
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_dataset_to_sql_empty_dataset_replaces_table(num_proc, tmp_path, set_sqlalchemy_silence_uber_warning):
+    # An empty dataset never enters the batch loop, so with if_exists="replace"
+    # the existing table (and its old rows) used to be left untouched.
+    output_sqlite_path = os.path.join(tmp_path, "tmp.sql")
+    with contextlib.closing(sqlite3.connect(output_sqlite_path)) as con:
+        con.execute("CREATE TABLE dataset(a INTEGER)")
+        con.executemany("INSERT INTO dataset(a) VALUES (?)", [(1,), (2,)])
+        con.commit()
+    empty = Dataset.from_dict({"a": []}, features=Features({"a": Value("int64")}))
+    SqlDatasetWriter(
+        empty, "dataset", "sqlite:///" + output_sqlite_path, num_proc=num_proc, if_exists="replace"
+    ).write()
+    with contextlib.closing(sqlite3.connect(output_sqlite_path)) as con:
+        assert con.execute("SELECT COUNT(*) FROM dataset").fetchone()[0] == 0
