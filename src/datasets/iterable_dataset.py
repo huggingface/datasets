@@ -4105,7 +4105,8 @@ class IterableDataset(DatasetInfoMixin):
             ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size)
         if max_buffer_input_shards > 1:
             ex_iterable = InterleavedShardsExamplesIterable(ex_iterable, max_buffer_input_shards)
-        ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
+        if buffer_size > 1:
+            ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
         return IterableDataset(
             ex_iterable,
             info=self._info.copy(),
