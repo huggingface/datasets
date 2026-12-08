@@ -79,7 +79,7 @@ You don't need to ask "can I work on this?" or "please assign me": those comment
 for an eligible issue gets priority.
 
 ## How to create a Pull Request?
-If you want to add a dataset see specific instructions in the section [*How to add a dataset*](#how-to-add-a-dataset).
+If you want to add a dataset see specific instructions in the section [*How to add a dataset*](#how-to-add-a-dataset-on-hugging-face).
 
 A pull request should either fix an issue that is open for contributions (link it with a closing keyword such as
 `Fixes #123`) or be a standalone PR for a short change with real impact, such as a bug fix or a broken documentation
