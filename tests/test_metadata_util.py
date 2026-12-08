@@ -315,6 +315,22 @@ def test_metadata_configs_invalid_data_files_path_element():
         )
 
 
+@pytest.mark.parametrize("token", ["null", "true", "2026-12-02"])
+def test_from_dataset_card_data_rejects_non_string_path_in_data_files_list(token):
+    raw_config = yaml.safe_load(
+        f"config_name: custom\ndata_files:\n- split: train\n  path: [train.csv, {token}]\n"
+    )
+    expected_config = yaml.safe_load(
+        f"config_name: custom\ndata_files:\n- split: train\n  path: [train.csv, {token}]\n"
+    )
+    card_data = DatasetCardData(configs=[raw_config])
+
+    with pytest.raises(ValueError, match="Expected data_files"):
+        MetadataConfigs.from_dataset_card_data(card_data)
+
+    assert card_data["configs"] == [expected_config]
+
+
 def test_split_order_in_metadata_configs_from_exported_parquet_files_and_dataset_infos():
     exported_parquet_files = [
         {
