@@ -22,26 +22,14 @@ if TYPE_CHECKING:
 
 @dataclass
 class Biosignal:
-    """
-    **Experimental.**
-    Biosignal [`Feature`] to read electrophysiology recordings (EEG, MEG, iEEG, EMG, fNIRS) with MNE-Python.
+    """**Experimental.** [`Feature`] to read electrophysiology recordings (EEG, MEG, iEEG, EMG, fNIRS) with MNE.
 
-    Input: a `str` or `pathlib.Path` path or URL, `bytes`, or a `dict` with the keys `path` and `bytes`.
-    A recording inside a BIDS dataset is read with `mne_bids.read_raw_bids`, so its sidecars are applied.
-    Recordings are read lazily (`preload=False`).
+    Input: a `str` or `Path` path/URL, `bytes`, or `{"path": ..., "bytes": ...}`. Recordings inside a BIDS tree are
+    read lazily (`preload=False`) with `mne_bids.read_raw_bids` so BIDS sidecars are applied.
 
     Args:
         decode (`bool`, defaults to `True`):
             Whether to decode the recording. If `False`, returns `{"path": path, "bytes": bytes}`.
-
-    Example:
-
-    ```py
-    >>> from datasets import load_dataset
-    >>> ds = load_dataset("bids", data_dir="path/to/bids", split="train")
-    >>> ds[0]["biosignal"]
-    <RawBrainVision | sub-01_task-rest_eeg.vhdr, 64 x 10000 (40.0 s), ~35 kB, data not loaded>
-    ```
     """
 
     decode: bool = True
@@ -56,14 +44,11 @@ class Biosignal:
         return self.pa_type
 
     def encode_example(self, value: Union[str, Path, bytes, bytearray, dict]) -> dict:
-        """Encode example into a format for Arrow."""
-        if isinstance(value, str):
-            return {"path": value, "bytes": None}
-        elif isinstance(value, Path):
-            return {"path": str(value.absolute()), "bytes": None}
-        elif isinstance(value, (bytes, bytearray)):
+        if isinstance(value, (str, Path)):
+            return {"path": str(value.absolute()) if isinstance(value, Path) else value, "bytes": None}
+        if isinstance(value, (bytes, bytearray)):
             return {"path": None, "bytes": bytes(value)}
-        elif isinstance(value, dict) and (value.get("path") is not None or value.get("bytes") is not None):
+        if isinstance(value, dict) and (value.get("path") is not None or value.get("bytes") is not None):
             return {"path": value.get("path"), "bytes": value.get("bytes")}
         raise ValueError(f"A biosignal sample should have one of 'path' or 'bytes', but got {value}.")
 
