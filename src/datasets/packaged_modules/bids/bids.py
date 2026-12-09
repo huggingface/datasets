@@ -62,7 +62,8 @@ class Bids(datasets.ArrowBasedBuilder):
                 return {}
 
         recordings = {ext for datatype in EPHY_ALLOWED_DATATYPES for ext in ALLOWED_DATATYPE_EXTENSIONS[datatype]}
-        filters = {"datatypes": _BIDS_DATATYPES, "extensions": [*recordings, ".nii", ".nii.gz"]}
+        extensions = [ext for e in (*recordings, ".nii", ".nii.gz") for ext in (e, e.upper())]
+        filters = {"datatypes": _BIDS_DATATYPES, "extensions": extensions}
         filters |= self.config.filters or {}
         splits = {}
         for split, files in self.config.data_files.items():
@@ -72,7 +73,9 @@ class Bids(datasets.ArrowBasedBuilder):
             splits[split] = rows = []
             for root, root_fnames in fnames.items():
                 for bids_path in find_matching_paths(root, **filters, fnames=root_fnames):
-                    if bids_path.split not in (None, "01") or bids_path.acquisition == "crosstalk":
+                    if bids_path.split not in (None, "01") or (
+                        bids_path.datatype == "meg" and bids_path.acquisition == "crosstalk"
+                    ):
                         continue  # a split FIF continuation (the recording is read from split-01), or MEG crosstalk
                     path = os.path.join(root, *bids_path.fpath.relative_to(bids_path.root).parts)
                     entities = {key: value for key, value in bids_path.entities.items() if value is not None}

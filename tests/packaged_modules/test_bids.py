@@ -37,14 +37,21 @@ def _touch(path):
 
 
 @pytest.mark.parametrize(
-    "description,expected", [(None, False), ("not json", False), ('{"BIDSVersion": "1.9"}', True)]
+    "description,ext,expected",
+    [
+        (None, ".edf", None),
+        ("not json", ".edf", None),
+        ('{"BIDSVersion": "1.9"}', ".EDF", "bids"),
+        ('{"BIDSVersion": "1.9"}', ".pdf", "pdffolder"),
+    ],
 )
-def test_bids_detection(tmp_path, description, expected):
-    recording = _touch(tmp_path / "sub-01" / "eeg" / "sub-01_task-rest_eeg.edf")
+def test_bids_detection(tmp_path, description, ext, expected):
+    recording = _touch(tmp_path / "sub-01" / "eeg" / f"sub-01_task-rest_eeg{ext}")
     if description is not None:
         (tmp_path / "dataset_description.json").write_text(description)
-    assert get_data_patterns(str(tmp_path)) == {"train": ["sub-*/**/sub-*"] if expected else ["**"]}
-    assert infer_module_for_data_files_list([str(recording)]) == ("bids" if expected else None, {})
+    valid = description == '{"BIDSVersion": "1.9"}'
+    assert get_data_patterns(str(tmp_path)) == {"train": ["sub-*/**/sub-*"] if valid else ["**"]}
+    assert infer_module_for_data_files_list([str(recording)]) == (expected, {})
 
 
 def test_bids_detection_remote(monkeypatch):
