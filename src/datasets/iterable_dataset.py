@@ -4212,6 +4212,11 @@ class IterableDataset(DatasetInfoMixin):
         """
         Create a new [`IterableDataset`] with only the first `n` elements.
 
+        > [!WARNING]
+        > With a PyTorch `DataLoader` and `num_workers > 1`, the `n` elements are split evenly across the
+        > workers and each worker takes its share from its own shards. If the shards have very different
+        > lengths, a worker can run out of elements early and fewer than `n` elements are returned in total.
+
         Args:
             n (`int`):
                 Number of elements to take.
