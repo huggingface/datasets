@@ -483,11 +483,11 @@ class ReadInstruction:
       # 10-fold validation:
       tests = datasets.load_dataset(
           'ylecun/mnist',
-          [datasets.ReadInstruction('train', from_=k, to=k+10, unit='%')
+          split=[datasets.ReadInstruction('train', from_=k, to=k+10, unit='%')
           for k in range(0, 100, 10)])
       trains = datasets.load_dataset(
           'ylecun/mnist',
-          [datasets.ReadInstruction('train', to=k, unit='%') + datasets.ReadInstruction('train', from_=k+10, unit='%')
+          split=[datasets.ReadInstruction('train', to=k, unit='%') + datasets.ReadInstruction('train', from_=k+10, unit='%')
           for k in range(0, 100, 10)])
 
     """
