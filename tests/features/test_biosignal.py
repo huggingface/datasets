@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import datasets
-from datasets import Biosignal, Dataset, Features, Value
+from datasets import Biosignal, Dataset, Features, List, Value
 
 from ..utils import require_mne, require_mne_bids
 
@@ -12,10 +12,21 @@ from ..utils import require_mne, require_mne_bids
 def test_biosignal_storage_and_schema(tmp_path, monkeypatch):
     features = Features({"signal": Biosignal(decode=False)})
     assert Features.from_dict(features.to_dict()) == features
-    assert features["signal"].flatten() == {"bytes": Value("binary"), "path": Value("string")}
-    path = tmp_path / "recording.edf"
-    dataset = Dataset.from_dict({"signal": [path, bytearray(b"raw")]}, features=features)
-    assert list(dataset["signal"]) == [{"path": str(path), "bytes": None}, {"path": None, "bytes": b"raw"}]
+    assert features["signal"].flatten() == {
+        "bytes": Value("binary"),
+        "path": Value("string"),
+        "files": List(Value("string")),
+    }
+    path = tmp_path / "recording.vhdr"
+    files = [str(path), str(path.with_suffix(".eeg"))]
+    dataset = Dataset.from_dict(
+        {"signal": [path, bytearray(b"raw"), {"path": str(path), "files": files}]}, features=features
+    )
+    assert list(dataset["signal"]) == [
+        {"path": str(path), "bytes": None, "files": None},
+        {"path": None, "bytes": b"raw", "files": None},
+        {"path": str(path), "bytes": None, "files": files},
+    ]
     with pytest.raises(ValueError, match="should have one of 'path' or 'bytes'"):
         Biosignal().encode_example({"path": None, "bytes": None})
     monkeypatch.setattr(datasets.config, "MNE_AVAILABLE", False)
@@ -44,5 +55,6 @@ def test_biosignal_rejects_unsafe_hub_paths(monkeypatch, path):
     import huggingface_hub
 
     monkeypatch.setattr(huggingface_hub, "parse_hf_uri", lambda *args, **kwargs: SimpleNamespace(path_in_repo=path))
+    url = "hf://datasets/test/bids/sub-01/eeg/sub-01_task-rest_eeg.edf"
     with pytest.raises(ValueError, match="must stay inside"):
-        Biosignal().decode_example("hf://datasets/test/bids/sub-01/eeg/sub-01_task-rest_eeg.edf")
+        Biosignal().decode_example({"path": url, "bytes": None, "files": [url]})

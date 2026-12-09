@@ -51,7 +51,6 @@ from .data_files import (
     DataFilesList,
     DataFilesPatternsDict,
     EmptyDatasetError,
-    _is_bids_dataset,
     _split_bids_path,
     get_data_patterns,
     sanitize_patterns,
@@ -76,6 +75,7 @@ from .packaged_modules import (
     _MODULE_TO_METADATA_FILE_NAMES,
     _PACKAGED_DATASETS_MODULES,
 )
+from .packaged_modules.bids import bids
 from .splits import Split
 from .utils import _dataset_viewer
 from .utils.file_utils import (
@@ -224,15 +224,12 @@ def infer_module_for_data_files_list(
         for suffix in xbasename(filepath).split(".")[1:]
     )
     if extensions_counter:
-        bids_exts = tuple(
-            e.lower() for e in (*_MODULE_TO_EXTENSIONS["bids"], *_MODULE_TO_METADATA_EXTENSIONS["bids"], ".nii.gz")
-        )
-        if any(filepath.lower().endswith(bids_exts) for filepath in data_files_list):
-            splits = [_split_bids_path(filepath) for filepath in data_files_list]
-            if all(splits) and all(
-                _is_bids_dataset(root, download_config=download_config) for root in {r for r, _ in splits}
-            ):
-                return "bids", {}
+        # BIDS: recordings in sub-* folders and a dataset_description.json, recognized from their names alone
+        recording_exts = tuple(e.lower() for e in (*_MODULE_TO_EXTENSIONS["bids"], *bids.EXTENSIONS, ".nii.gz"))
+        if any(xbasename(f) == "dataset_description.json" for f in data_files_list) and any(
+            _split_bids_path(f) and f.lower().endswith(recording_exts) for f in data_files_list
+        ):
+            return "bids", {}
 
         def sort_key(ext_count: tuple[tuple[str, bool], int]) -> tuple[int, bool]:
             """Sort by count and set ".parquet" as the favorite in case of a draw, and ignore metadata files"""

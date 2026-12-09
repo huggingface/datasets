@@ -1,6 +1,4 @@
-import io
 import shutil
-from fnmatch import fnmatch
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +6,6 @@ import pytest
 
 from datasets import Biosignal, load_dataset
 from datasets.data_files import get_data_patterns
-from datasets.download.download_config import DownloadConfig
 from datasets.load import infer_module_for_data_files_list
 from datasets.packaged_modules.bids.bids import EXTENSIONS
 
@@ -23,7 +20,8 @@ def bids_root(tmp_path_factory):
     root = tmp_path_factory.mktemp("bids")
     for subject, task, sex, line_freq in [("01", "rest", 2, 50.0), ("01", "motor", 2, 50.0), ("02", "rest", 1, 60.0)]:
         raw = mne.io.RawArray(np.full((2, 100), 1e-5), mne.create_info(2, 100.0, "eeg"), verbose="ERROR")
-        raw.info["line_freq"], raw.info["subject_info"] = line_freq, {"sex": sex}
+        raw.info["line_freq"], raw.info["subject_info"], raw.info["bads"] = line_freq, {"sex": sex}, ["1"]
+        raw.set_montage(mne.channels.make_dig_montage({"0": [0, 0, 0.1], "1": [0, 0.1, 0]}, coord_frame="head"))
         raw.set_annotations(mne.Annotations([0.1], [0.2], [f"ev_{task}"]))
         bp = mne_bids.BIDSPath(subject=subject, session="01", task=task, datatype="eeg", root=root)
         mne_bids.write_raw_bids(raw, bp, allow_preload=True, format="BrainVision", verbose="ERROR")
@@ -38,32 +36,17 @@ def _touch(path):
 
 @pytest.mark.parametrize(
     "description,ext,expected",
-    [
-        (None, ".edf", None),
-        ("not json", ".edf", None),
-        ('{"BIDSVersion": "1.9"}', ".EDF", "bids"),
-        ('{"BIDSVersion": "1.9"}', ".pdf", "pdffolder"),
-    ],
+    [(False, ".edf", None), (True, ".EDF", "bids"), (True, ".pdf", "pdffolder")],
 )
 def test_bids_detection(tmp_path, description, ext, expected):
-    recording = _touch(tmp_path / "sub-01" / "eeg" / f"sub-01_task-rest_eeg{ext}")
-    if description is not None:
-        (tmp_path / "dataset_description.json").write_text(description)
-    valid = description == '{"BIDSVersion": "1.9"}'
-    assert get_data_patterns(str(tmp_path)) == {"train": ["sub-*/**/sub-*"] if valid else ["**"]}
-    assert infer_module_for_data_files_list([str(recording)]) == (expected, {})
-
-
-def test_bids_detection_remote(monkeypatch):
-    root = "hf://datasets/a/b@refs%2Fpr%2F1"
-    recording = f"{root}/sub-01/meg/sub-01_task-rest_meg.ds/sub-01_task-rest_meg.res4"
-
-    def open_desc(path, mode, *, download_config):
-        assert (path, download_config.token) == (f"{root}/dataset_description.json", "token")
-        return io.BytesIO(b'{"BIDSVersion": "1.9.0"}')
-
-    monkeypatch.setattr("datasets.data_files.xopen", open_desc)
-    assert infer_module_for_data_files_list([recording], download_config=DownloadConfig(token="token")) == ("bids", {})
+    # BIDS is detected from file names alone: sub-* recordings and a dataset_description.json, which is not read
+    files = [str(_touch(tmp_path / "sub-01" / "eeg" / f"sub-01_task-rest_eeg{ext}"))]
+    if description:
+        files.append(str(_touch(tmp_path / "dataset_description.json")))
+    assert get_data_patterns(str(tmp_path)) == {
+        "train": ["sub-*/**/sub-*", "*.json", "*.tsv"] if description else ["**"]
+    }
+    assert infer_module_for_data_files_list(files) == (expected, {})
 
 
 @require_mne_bids
@@ -132,28 +115,28 @@ def test_bids_nifti_and_non_bids_dir(bids_root, tmp_path):
 @require_mne_bids
 def test_biosignal_hub_download(bids_root, tmp_path, monkeypatch):
     import huggingface_hub
+    import mne_bids
 
-    source, snapshot = tmp_path / "source", tmp_path / "snapshot"
-    shutil.copytree(bids_root, source)
-    recording = "sub-01/ses-01/eeg/sub-01_ses-01_task-rest_eeg.vhdr"
-
-    def ls(self, path, *, revision):
-        assert (revision, self.token) == ("refs/pr/1", "token")
-        d = source / path.removeprefix("datasets/test/bids").lstrip("/")
-        return [{"name": f"{path}/{p.name}", "type": "file" if p.is_file() else "directory"} for p in d.iterdir()]
+    rows = load_dataset(str(bids_root), split="train").cast_column("biosignal", Biosignal(decode=False))
+    row = next(r["biosignal"] for r in rows if (r["subject"], r["task"]) == ("01", "rest"))
+    files = sorted(Path(f).relative_to(bids_root).as_posix() for f in row["files"])
+    assert "sub-01/ses-01/eeg/sub-01_ses-01_space-CapTrak_electrodes.tsv" in files
+    assert not any("motor" in f or "sub-02" in f for f in files)
+    snapshot, url = tmp_path / "snapshot", "hf://datasets/test/bids@refs%2Fpr%2F1"
 
     def snapshot_download(repo_id, *, revision, allow_patterns, token, **kwargs):
-        assert (repo_id, revision, token) == ("test/bids", "refs/pr/1", "token")
-        for p in source.rglob("*"):
-            rel = p.relative_to(source)
-            if p.is_file() and any(fnmatch(rel.as_posix(), pat) for pat in allow_patterns):
-                _touch(snapshot / rel).write_bytes(p.read_bytes())
+        # only the files listed in the row are downloaded, without listing the repository
+        assert (repo_id, revision, token, sorted(allow_patterns)) == ("test/bids", "refs/pr/1", "token", files)
+        for f in files:
+            _touch(snapshot / f).write_bytes((bids_root / f).read_bytes())
         return str(snapshot)
 
-    monkeypatch.setattr(huggingface_hub.HfFileSystem, "ls", ls)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
-    raw = Biosignal().decode_example(f"hf://datasets/test/bids@refs%2Fpr%2F1/{recording}", {"test/bids": "token"})
+    value = {"path": f"{url}/{Path(row['path']).relative_to(bids_root).as_posix()}", "bytes": None}
+    raw = Biosignal().decode_example({**value, "files": [f"{url}/{f}" for f in files]}, {"test/bids": "token"})
+    expected = mne_bids.read_raw_bids(row["path"], verbose="ERROR")
+    assert raw.info["bads"] == expected.info["bads"] == ["1"]
+    assert (
+        raw.get_montage().get_positions()["ch_pos"].keys() == expected.get_montage().get_positions()["ch_pos"].keys()
+    )
     assert raw.info["line_freq"] == 50.0 and list(raw.annotations.description) == ["ev_rest"]
-    downloaded = {p.name for p in snapshot.rglob("*") if p.is_file()}
-    assert {"participants.tsv", "sub-01_ses-01_task-rest_eeg.eeg"} <= downloaded
-    assert not any("motor" in name or "sub-02" in name for name in downloaded)

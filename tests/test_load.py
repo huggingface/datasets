@@ -701,10 +701,12 @@ def test_hub_module_factory_exported_infos(tmp_path, monkeypatch, module, filena
     data_file = tmp_path / filename
     data_file.parent.mkdir(parents=True, exist_ok=True)
     data_file.touch()
-    (tmp_path / "dataset_description.json").write_text('{"BIDSVersion": "1.9.0"}')
+    description = tmp_path / "dataset_description.json"
+    description.write_text('{"BIDSVersion": "1.9.0"}')
     monkeypatch.setattr(datasets.config, "USE_PARQUET_EXPORT", True)
     monkeypatch.setattr("datasets.load.HfApi.hf_hub_download", lambda *args, **kwargs: str(readme))
-    monkeypatch.setattr("datasets.load.get_data_patterns", lambda *args, **kwargs: {"train": [str(data_file)]})
+    patterns = {"train": [str(data_file), str(description)]}
+    monkeypatch.setattr("datasets.load.get_data_patterns", lambda *args, **kwargs: patterns)
 
     def missing_metadata(*args, **kwargs):
         raise FileNotFoundError

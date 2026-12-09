@@ -177,12 +177,15 @@ _MODULE_TO_METADATA_FILE_NAMES["lance"] = lance.Lance.METADATA_FILE_NAMES
 _MODULE_TO_METADATA_FILE_NAMES["mmcif"] = imagefolder.ImageFolder.METADATA_FILENAMES
 _MODULE_TO_METADATA_FILE_NAMES["pdb"] = imagefolder.ImageFolder.METADATA_FILENAMES
 _MODULE_TO_METADATA_FILE_NAMES["harbor"] = harbor.Harbor.METADATA_FILENAMES
+_MODULE_TO_METADATA_FILE_NAMES["bids"] = bids.METADATA_FILENAMES
 
 _MODULE_TO_METADATA_EXTENSIONS: Dict[str, List[str]] = {}
 for _module in _MODULE_TO_EXTENSIONS:
     _MODULE_TO_METADATA_EXTENSIONS[_module] = []
 _MODULE_TO_METADATA_EXTENSIONS["lance"] = lance.Lance.METADATA_EXTENSIONS
-_MODULE_TO_METADATA_EXTENSIONS["bids"] = [ext for e in bids.EXTENSIONS for ext in (e, e.upper())]
+_MODULE_TO_METADATA_EXTENSIONS["bids"] = [
+    ext for e in bids.EXTENSIONS + bids.METADATA_EXTENSIONS for ext in (e, e.upper())
+]
 
 # Total
 
