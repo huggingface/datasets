@@ -1087,7 +1087,10 @@ class xPath(type(Path())):
     """Extension of `pathlib.Path` to support both local paths and remote URLs."""
 
     def __init__(self, *args, download_config: Optional[DownloadConfig] = None):
-        super().__init__(*args)
+        # `pathlib` >= 3.12 parses the path in `__init__`, while older versions parse it in `__new__`
+        # and inherit `object.__init__`, which rejects the path arguments
+        if Path.__init__ is not object.__init__:
+            super().__init__(*args)
         self.download_config = download_config
 
     def __str__(self):
