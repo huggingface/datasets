@@ -24,15 +24,22 @@ def ujson_loads(*args, **kwargs):
         return pd.io.json.loads(*args, **kwargs)
 
 
-def json_encode_field(example: Any, json_field_path: list[str]) -> Any:
+def json_encode_field(example: Any, json_field_path: list[str], strict: bool = False) -> Any:
     if json_field_path:
         field, *json_field_path = json_field_path
         if example is None:
             return None
         elif field == 0:
-            return [json_encode_field(x, json_field_path) for x in example]
+            if strict and not isinstance(example, (list, tuple)):
+                raise TypeError(
+                    f"Expected a list to encode a List(Json) field, got {type(example).__name__}"
+                )
+            return [json_encode_field(x, json_field_path, strict=strict) for x in example]
         else:
-            return {**example, field: json_encode_field(example.get(field), json_field_path)}
+            return {
+                **example,
+                field: json_encode_field(example.get(field), json_field_path, strict=strict),
+            }
     elif example is None:
         # keep missing values as real nulls instead of the JSON string "null"
         return None
