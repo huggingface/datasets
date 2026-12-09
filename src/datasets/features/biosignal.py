@@ -1,3 +1,4 @@
+import functools
 import tempfile
 from dataclasses import dataclass, field
 from glob import escape
@@ -56,8 +57,10 @@ class Biosignal:
 
     def encode_example(self, value: Union[str, Path, bytes, bytearray, dict]) -> dict:
         """Encode example into a format for Arrow."""
-        if isinstance(value, (str, Path)):
-            return {"path": str(value), "bytes": None}
+        if isinstance(value, str):
+            return {"path": value, "bytes": None}
+        elif isinstance(value, Path):
+            return {"path": str(value.absolute()), "bytes": None}
         elif isinstance(value, (bytes, bytearray)):
             return {"path": None, "bytes": bytes(value)}
         elif isinstance(value, dict) and (value.get("path") is not None or value.get("bytes") is not None):
@@ -75,54 +78,21 @@ class Biosignal:
         path, bytes_ = (value, None) if isinstance(value, str) else (value["path"], value["bytes"])
         if path is None and bytes_ is None:
             raise ValueError(f"A biosignal should have one of 'path' or 'bytes' but both are None in {value}.")
+        bids = config.MNE_BIDS_AVAILABLE and path is not None and _split_bids_path(path) is not None
         if bytes_ is None and not is_local_path(path):
-            download_config = DownloadConfig(token=_resolve_token(path, token_per_repo_id or {}))
-            if path.startswith(("hf://datasets/", config.HF_ENDPOINT + "/datasets/")):
-                from huggingface_hub import HfFileSystem, parse_hf_uri, snapshot_download
-
-                resolved = parse_hf_uri(path, endpoint=config.HF_ENDPOINT)
-                recording = PurePosixPath(resolved.path_in_repo)
-                if (
-                    not recording.parts
-                    or recording.is_absolute()
-                    or ".." in recording.parts
-                    or "\\" in str(recording)
-                    or PureWindowsPath(recording).drive
-                ):
-                    raise ValueError("A Hub recording path must stay inside its repository.")
-                # The recording directory holds the recording and its companion files, whatever their names. The
-                # directories above it hold the sidecars it inherits and participants.tsv.
-                allow_patterns = [f"{escape(recording.parent.as_posix())}/*"]
-                if not config.HF_HUB_OFFLINE:
-                    fs = HfFileSystem(token=download_config.token, endpoint=config.HF_ENDPOINT)
-                    for directory in recording.parents[1:]:
-                        for entry in fs.ls(
-                            f"datasets/{resolved.id}/{directory.as_posix()}", revision=resolved.revision
-                        ):
-                            name = PurePosixPath(entry["name"]).name
-                            if entry["type"] == "file" and name.endswith((".json", ".tsv")):
-                                allow_patterns.append(escape((directory / name).as_posix()))
-                snapshot = snapshot_download(
-                    resolved.id,
-                    repo_type=resolved.type,
-                    revision=resolved.revision,
-                    allow_patterns=allow_patterns,
-                    token=download_config.token,
-                    endpoint=config.HF_ENDPOINT,
-                    local_files_only=config.HF_HUB_OFFLINE,
-                )
-                path = str(Path(snapshot) / recording)
+            token = _resolve_token(path, token_per_repo_id or {})
+            if bids and path.startswith(("hf://datasets/", config.HF_ENDPOINT + "/datasets/")):
+                path = _download_bids_recording(path, token)
             else:
-                with xopen(path, "rb", download_config=download_config) as f:
+                with xopen(path, "rb", download_config=DownloadConfig(token=token)) as f:
                     bytes_ = f.read()
-
         if bytes_ is not None:
             # tempfile until mne>=1.14 supports BytesIO across readers (mne-tools/mne-python#14516, #14517)
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp_path = Path(tmpdir) / (xbasename(path) if path else "raw.fif")
                 tmp_path.write_bytes(bytes_)
                 return mne.io.read_raw(tmp_path, preload=True, verbose="ERROR")
-        if config.MNE_BIDS_AVAILABLE and _split_bids_path(path):  # inside a BIDS tree, so read its sidecars too
+        if bids:
             import mne_bids
 
             return mne_bids.read_raw_bids(path, verbose="ERROR")
@@ -137,3 +107,56 @@ class Biosignal:
     def cast_storage(self, storage: Union[pa.StringArray, pa.BinaryArray, pa.StructArray]) -> pa.StructArray:
         """Cast an Arrow array to the Biosignal arrow storage type."""
         return _cast_to_bytes_path_struct(storage, self.pa_type)
+
+
+@functools.cache
+def _list_hub_sidecars(
+    repo_id: str, revision: Optional[str], parent: str, token: Optional[Union[bool, str]], endpoint: str
+) -> tuple[str, ...]:
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem(token=token, endpoint=endpoint)
+    path = f"datasets/{repo_id}" if parent == "." else f"datasets/{repo_id}/{parent}"
+    return tuple(
+        escape(name if parent == "." else f"{parent}/{name}")
+        for entry in fs.ls(path, revision=revision)
+        if entry["type"] == "file" and (name := PurePosixPath(entry["name"]).name).endswith((".json", ".tsv"))
+    )
+
+
+def _download_bids_recording(url: str, token) -> str:
+    """Download a BIDS recording from the Hub with the files that share its name and the sidecars it inherits."""
+    from huggingface_hub import parse_hf_uri, snapshot_download
+    from mne_bids import get_bids_path_from_fname
+
+    resolved = parse_hf_uri(url, endpoint=config.HF_ENDPOINT)
+    recording = PurePosixPath(resolved.path_in_repo)
+    if (
+        ".." in recording.parts
+        or recording.is_absolute()
+        or "\\" in str(recording)
+        or PureWindowsPath(recording).drive
+    ):
+        raise ValueError("A Hub recording path must stay inside its repository.")
+    # BIDS names the companion files (`.eeg`, `.fdt`, FIF splits, ...) and per-recording sidecars with this stem
+    stem = get_bids_path_from_fname(recording.name, check=False).update(split=None, suffix=None, extension=None)
+    directory = escape(recording.parent.as_posix())
+    allow_patterns = [
+        f"{directory}/{escape(stem.basename)}_*",
+        *(f"{directory}/*{suffix}.*" for suffix in ("electrodes", "coordsystem", "optodes", "markers", "headshape")),
+    ]
+    if not config.HF_HUB_OFFLINE:  # the sidecars above the recording directory
+        for parent in recording.parents[1:]:
+            allow_patterns.extend(
+                _list_hub_sidecars(resolved.id, resolved.revision, parent.as_posix(), token, config.HF_ENDPOINT)
+            )
+    snapshot = snapshot_download(
+        resolved.id,
+        repo_type=resolved.type,
+        revision=resolved.revision,
+        allow_patterns=allow_patterns,
+        token=token,
+        endpoint=config.HF_ENDPOINT,
+        local_files_only=config.HF_HUB_OFFLINE,
+    )
+    return str(Path(snapshot) / recording)

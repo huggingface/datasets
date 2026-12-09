@@ -268,8 +268,8 @@ def _is_unrequested_hidden_file_or_is_inside_unrequested_hidden_dir(matched_rel_
 
 
 def _split_bids_path(path: str) -> Optional[tuple[str, str]]:
-    """Split a path into its BIDS root and the rest, which starts with the (last) `sub-<label>` directory."""
-    match = re.match(r"^(?:(.*)[/\\])?(sub-[A-Za-z0-9]+[/\\].*)$", path)
+    """Split the path of a `sub-*` file below a `sub-<label>` directory into its BIDS root and the rest."""
+    match = re.match(r"^(?:(.*)[/\\])?(sub-[A-Za-z0-9]+[/\\](?:.*[/\\])?sub-[^/\\]+)$", path)
     return (match.group(1) or "", match.group(2)) if match else None
 
 
@@ -277,10 +277,9 @@ def _is_bids_dataset(base_path: str, download_config: Optional[DownloadConfig] =
     try:
         with xopen(xjoin(base_path, "dataset_description.json"), "rb", download_config=download_config) as f:
             description = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+    except (FileNotFoundError, ValueError):  # missing, or not JSON
         return False
-    bids_version = description.get("BIDSVersion") if isinstance(description, dict) else None
-    return isinstance(bids_version, str) and bool(bids_version.strip())
+    return isinstance(description, dict) and "BIDSVersion" in description
 
 
 def _get_data_files_patterns(

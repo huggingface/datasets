@@ -224,12 +224,11 @@ def infer_module_for_data_files_list(
         for suffix in xbasename(filepath).split(".")[1:]
     )
     if extensions_counter:
-        if all(xbasename(filepath).startswith("sub-") for filepath in data_files_list):
-            splits = [_split_bids_path(filepath) for filepath in data_files_list]
-            if all(splits) and all(
-                _is_bids_dataset(root, download_config=download_config) for root in dict.fromkeys(r for r, _ in splits)
-            ):
-                return "bids", {}
+        splits = [_split_bids_path(filepath) for filepath in data_files_list]
+        if all(splits) and all(
+            _is_bids_dataset(root, download_config=download_config) for root in {r for r, _ in splits}
+        ):
+            return "bids", {}
 
         def sort_key(ext_count: tuple[tuple[str, bool], int]) -> tuple[int, bool]:
             """Sort by count and set ".parquet" as the favorite in case of a draw, and ignore metadata files"""

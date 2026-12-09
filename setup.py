@@ -200,7 +200,8 @@ TESTS_REQUIRE = [
     "nibabel>=5.3.1",
     "trimesh>=4.10.0",
     "teich==0.3.8",
-    "mne-bids[full]>=0.21; python_version >= '3.11'",  # mne-bids 0.21 requires python 3.11
+    "mne-bids>=0.21; python_version >= '3.11'",  # mne-bids 0.21 requires python 3.11
+    "pybv; python_version >= '3.11'",  # to write BrainVision test recordings
 ]
 
 NUMPY2_INCOMPATIBLE_LIBRARIES = [
