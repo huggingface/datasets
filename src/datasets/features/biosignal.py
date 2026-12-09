@@ -94,7 +94,7 @@ class Biosignal:
         return _cast_to_bytes_path_struct(storage, self.pa_type)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def _list_hub_sidecars(
     repo_id: str, revision: Optional[str], parent: str, token: Optional[Union[bool, str]], endpoint: str
 ) -> tuple[str, ...]:

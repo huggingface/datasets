@@ -1,6 +1,5 @@
 """Loader for BIDS (Brain Imaging Data Structure) datasets: one row per recording."""
 
-import functools
 import json
 import os
 from collections import defaultdict
@@ -52,19 +51,11 @@ class Bids(datasets.ArrowBasedBuilder):
         from mne_bids.config import _BIDS_DATATYPES, ALLOWED_DATATYPE_EXTENSIONS, EPHY_ALLOWED_DATATYPES
 
         # `open` and `os.path` are patched to also work on remote files; mne-bids only gets paths and bytes
-        @functools.cache
-        def participants(root):
-            tsv = os.path.join(root, "participants.tsv")
-            try:
-                with open(tsv, "rb") as f:
-                    return read_participants(tsv, content=f.read())
-            except FileNotFoundError:
-                return {}
-
         recordings = {ext for datatype in EPHY_ALLOWED_DATATYPES for ext in ALLOWED_DATATYPE_EXTENSIONS[datatype]}
         extensions = [ext for e in (*recordings, ".nii", ".nii.gz") for ext in (e, e.upper())]
         filters = {"datatypes": _BIDS_DATATYPES, "extensions": extensions}
         filters |= self.config.filters or {}
+        participants = {}
         splits = {}
         for split, files in self.config.data_files.items():
             fnames = defaultdict(list)  # BIDS root -> data files relative to it
@@ -72,6 +63,13 @@ class Bids(datasets.ArrowBasedBuilder):
                 fnames[root].append(fname)
             splits[split] = rows = []
             for root, root_fnames in fnames.items():
+                if root not in participants:
+                    tsv = os.path.join(root, "participants.tsv")
+                    try:
+                        with open(tsv, "rb") as f:
+                            participants[root] = read_participants(tsv, content=f.read())
+                    except FileNotFoundError:
+                        participants[root] = {}
                 for bids_path in find_matching_paths(root, **filters, fnames=root_fnames):
                     if bids_path.split not in (None, "01") or (
                         bids_path.datatype == "meg" and bids_path.acquisition == "crosstalk"
@@ -88,7 +86,7 @@ class Bids(datasets.ArrowBasedBuilder):
                             "suffix": bids_path.suffix,
                             "extension": bids_path.extension,
                             "metadata": json.dumps(
-                                {"participant": participants(root).get(bids_path.subject)}, default=str
+                                {"participant": participants[root].get(bids_path.subject)}, default=str
                             ),
                         }
                     )
