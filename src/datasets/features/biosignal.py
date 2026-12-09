@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Union
 import pyarrow as pa
 
 from .. import config
+from ..data_files import _split_bids_path
 from ..download.download_config import DownloadConfig
 from ..utils.file_utils import is_local_path, xbasename, xopen
 from .bio_sequence import _cast_to_bytes_path_struct, _resolve_token
@@ -121,12 +122,7 @@ class Biosignal:
                 tmp_path = Path(tmpdir) / (xbasename(path) if path else "raw.fif")
                 tmp_path.write_bytes(bytes_)
                 return mne.io.read_raw(tmp_path, preload=True, verbose="ERROR")
-        fname = xbasename(path)
-        if (
-            config.MNE_BIDS_AVAILABLE
-            and fname.startswith("sub-")
-            and fname.split("_", 1)[0] in Path(path).parent.parts
-        ):
+        if config.MNE_BIDS_AVAILABLE and _split_bids_path(path):  # inside a BIDS tree, so read its sidecars too
             import mne_bids
 
             return mne_bids.read_raw_bids(path, verbose="ERROR")

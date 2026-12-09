@@ -159,7 +159,7 @@ for _ext, (_module, _) in _EXTENSION_TO_MODULE.items():
 
 for _module in _MODULE_TO_EXTENSIONS:
     _MODULE_TO_EXTENSIONS[_module].append(".zip")
-_MODULE_TO_EXTENSIONS["bids"] = []  # BIDS is detected from the directory layout (load.py)
+_MODULE_TO_EXTENSIONS["bids"] = list(niftifolder.NiftiFolder.EXTENSIONS)  # BIDS is detected from its layout (load.py)
 
 # Used to filter data files based on file names
 _MODULE_TO_METADATA_FILE_NAMES: Dict[str, List[str]] = {}
@@ -180,7 +180,7 @@ _MODULE_TO_METADATA_EXTENSIONS: Dict[str, List[str]] = {}
 for _module in _MODULE_TO_EXTENSIONS:
     _MODULE_TO_METADATA_EXTENSIONS[_module] = []
 _MODULE_TO_METADATA_EXTENSIONS["lance"] = lance.Lance.METADATA_EXTENSIONS
-_MODULE_TO_METADATA_EXTENSIONS["bids"] = list(bids.EXTENSIONS)
+_MODULE_TO_METADATA_EXTENSIONS["bids"] = bids.EXTENSIONS
 
 # Total
 

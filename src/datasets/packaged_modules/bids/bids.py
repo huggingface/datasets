@@ -16,23 +16,9 @@ from datasets.builder import Key
 from datasets.data_files import _split_bids_path
 
 
-NIFTI_EXTENSIONS = (".nii", ".nii.gz")
-# BIDS recording extensions, let through data files resolution at import time (no mne-bids import there).
-# Directory formats are found through the files they contain: `.res4` for CTF `.ds`, `.mef` for MEF3 `.mefd`
-EXTENSIONS = (
-    ".vhdr",
-    ".edf",
-    ".bdf",
-    ".set",
-    ".fif",
-    ".con",
-    ".sqd",
-    ".res4",
-    ".mef",
-    ".nwb",
-    ".snirf",
-    *NIFTI_EXTENSIONS,
-)
+# Recording extensions that data files resolution would otherwise drop, since it runs before mne-bids is imported.
+# CTF `.ds` and MEF3 `.mefd` directories are found through the files they contain (`.res4`, `.mef`).
+EXTENSIONS = [".vhdr", ".edf", ".bdf", ".set", ".fif", ".con", ".sqd", ".res4", ".mef", ".nwb", ".snirf"]
 
 
 @dataclass
@@ -67,11 +53,16 @@ class Bids(datasets.ArrowBasedBuilder):
         if not datasets.config.MNE_BIDS_AVAILABLE:
             raise ImportError("To load BIDS datasets, please install 'mne-bids'.")
         from mne_bids import find_matching_paths, read_participants
-        from mne_bids.config import _BIDS_DATATYPES
+        from mne_bids.config import _BIDS_DATATYPES, ALLOWED_DATATYPE_EXTENSIONS, EPHY_ALLOWED_DATATYPES
 
         # `open`, `glob` and `os.path` are patched to also work on remote files; mne-bids only gets path strings
         json_glob = functools.cache(lambda pattern: glob.glob(pattern, recursive=True))
-        filters = {"datatypes": _BIDS_DATATYPES, **(self.config.filters or {})}
+        recordings = {ext for datatype in EPHY_ALLOWED_DATATYPES for ext in ALLOWED_DATATYPE_EXTENSIONS[datatype]}
+        filters = {
+            "datatypes": _BIDS_DATATYPES,
+            "extensions": [*recordings, ".nii", ".nii.gz"],
+            **(self.config.filters or {}),
+        }
         participants = {}  # BIDS root -> subject -> participants.tsv row
         splits = {}
         for split, files in self.config.data_files.items():
@@ -95,7 +86,7 @@ class Bids(datasets.ArrowBasedBuilder):
                     )
                     splits[split].append(
                         {
-                            "nifti" if bids_path.extension in NIFTI_EXTENSIONS else "biosignal": {
+                            "biosignal" if bids_path.datatype in EPHY_ALLOWED_DATATYPES else "nifti": {
                                 "path": path,
                                 "bytes": None,
                             },

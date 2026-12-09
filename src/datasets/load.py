@@ -224,9 +224,7 @@ def infer_module_for_data_files_list(
         for suffix in xbasename(filepath).split(".")[1:]
     )
     if extensions_counter:
-        if all(xbasename(filepath).startswith("sub-") for filepath in data_files_list) and any(
-            filepath.endswith(tuple(_MODULE_TO_METADATA_EXTENSIONS["bids"])) for filepath in data_files_list
-        ):
+        if all(xbasename(filepath).startswith("sub-") for filepath in data_files_list):
             splits = [_split_bids_path(filepath) for filepath in data_files_list]
             if all(splits) and all(
                 _is_bids_dataset(root, download_config=download_config) for root in dict.fromkeys(r for r, _ in splits)
