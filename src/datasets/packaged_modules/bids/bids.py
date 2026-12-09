@@ -58,11 +58,15 @@ class Bids(datasets.ArrowBasedBuilder):
         participants = {}
         splits = {}
         for split, files in self.config.data_files.items():
-            fnames = defaultdict(list)  # BIDS root -> data files relative to it
-            for root, fname in filter(None, map(_split_bids_path, files)):
-                fnames[root].append(fname)
-            splits[split] = rows = []
-            for root, root_fnames in fnames.items():
+            fnames_by_root = defaultdict(list)  # BIDS root -> relative paths inside it
+            for filepath in files:
+                split_path = _split_bids_path(filepath)
+                if split_path is not None:
+                    root, rel_path = split_path
+                    fnames_by_root[root].append(rel_path)
+
+            rows = []
+            for root, root_fnames in fnames_by_root.items():
                 if root not in participants:
                     tsv = os.path.join(root, "participants.tsv")
                     try:
@@ -70,17 +74,18 @@ class Bids(datasets.ArrowBasedBuilder):
                             participants[root] = read_participants(tsv, content=f.read())
                     except FileNotFoundError:
                         participants[root] = {}
+
                 for bids_path in find_matching_paths(root, **filters, fnames=root_fnames):
-                    if bids_path.split not in (None, "01") or (
-                        bids_path.datatype == "meg" and bids_path.acquisition == "crosstalk"
-                    ):
-                        continue  # a split FIF continuation (the recording is read from split-01), or MEG crosstalk
-                    path = os.path.join(root, *bids_path.fpath.relative_to(bids_path.root).parts)
-                    entities = {key: value for key, value in bids_path.entities.items() if value is not None}
-                    entities.pop("split", None)
+                    is_split_continuation = bids_path.split not in (None, "01")
+                    is_meg_crosstalk = bids_path.datatype == "meg" and bids_path.acquisition == "crosstalk"
+                    if is_split_continuation or is_meg_crosstalk:
+                        continue
+                    rel_parts = bids_path.fpath.relative_to(bids_path.root).parts
+                    media_col = "biosignal" if bids_path.datatype in EPHY_ALLOWED_DATATYPES else "nifti"
+                    entities = {k: v for k, v in bids_path.entities.items() if v is not None and k != "split"}
                     rows.append(
                         {
-                            "biosignal" if bids_path.datatype in EPHY_ALLOWED_DATATYPES else "nifti": {"path": path},
+                            media_col: {"path": os.path.join(root, *rel_parts)},
                             **entities,
                             "datatype": bids_path.datatype,
                             "suffix": bids_path.suffix,
@@ -90,14 +95,15 @@ class Bids(datasets.ArrowBasedBuilder):
                             ),
                         }
                     )
+            splits[split] = rows
 
         if self.info.features is None:
-            media = {"biosignal": datasets.Biosignal(), "nifti": datasets.Nifti(), "metadata": datasets.Json()}
-            columns = {
-                **dict.fromkeys(col for rows in splits.values() for row in rows for col in row),
-                "metadata": None,
-            }
-            self.info.features = datasets.Features({col: media.get(col, datasets.Value("string")) for col in columns})
+            feature_types = {"biosignal": datasets.Biosignal(), "nifti": datasets.Nifti(), "metadata": datasets.Json()}
+            columns = dict.fromkeys(col for rows in splits.values() for row in rows for col in row)
+            columns.setdefault("metadata", None)
+            self.info.features = datasets.Features(
+                {col: feature_types.get(col, datasets.Value("string")) for col in columns}
+            )
         return [datasets.SplitGenerator(name=split, gen_kwargs={"rows": rows}) for split, rows in splits.items()]
 
     def _generate_shards(self, rows: list[dict[str, Any]]) -> Iterator[str]:

@@ -102,11 +102,14 @@ def _list_hub_sidecars(
 
     fs = HfFileSystem(token=token, endpoint=endpoint)
     path = f"datasets/{repo_id}" if parent == "." else f"datasets/{repo_id}/{parent}"
-    return tuple(
-        escape(name if parent == "." else f"{parent}/{name}")
-        for entry in fs.ls(path, revision=revision)
-        if entry["type"] == "file" and (name := PurePosixPath(entry["name"]).name).endswith((".json", ".tsv"))
-    )
+    patterns = []
+    for entry in fs.ls(path, revision=revision):
+        if entry["type"] != "file":
+            continue
+        name = PurePosixPath(entry["name"]).name
+        if name.endswith((".json", ".tsv")):
+            patterns.append(escape(name if parent == "." else f"{parent}/{name}"))
+    return tuple(patterns)
 
 
 def _download_bids_recording(url: str, token) -> str:
