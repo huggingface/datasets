@@ -200,8 +200,7 @@ TESTS_REQUIRE = [
     "nibabel>=5.3.1",
     "trimesh>=4.10.0",
     "teich==0.3.8",
-    "mne>=1.13",
-    "mne-bids[full]>=0.14",
+    "mne-bids[full]>=0.21; python_version >= '3.11'",  # mne-bids 0.21 requires python 3.11
 ]
 
 NUMPY2_INCOMPATIBLE_LIBRARIES = [
@@ -227,7 +226,7 @@ BIO_REQUIRE = ["biopython>=1.80"]
 
 NIBABEL_REQUIRE = ["nibabel>=5.3.2", "ipyniivue==2.4.2"]
 
-BIDS_REQUIRE = ["mne>=1.13", "mne-bids>=0.14"]
+BIDS_REQUIRE = ["mne-bids>=0.21"]
 
 ICEBERG_REQUIRE = ["pyiceberg>=0.7.0"]
 

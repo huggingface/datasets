@@ -328,9 +328,6 @@ def _cast_to_python_objects(obj: Any, only_1d_for_numpy: bool, optimize_list_cas
         from Bio.PDB.Structure import Structure
         from Bio.SeqRecord import SeqRecord
 
-    if config.MNE_AVAILABLE and "mne" in sys.modules:
-        import mne
-
     if config.TORCHCODEC_AVAILABLE and "torchcodec" in sys.modules:
         from torchcodec.decoders import AudioDecoder, VideoDecoder
 
@@ -410,8 +407,6 @@ def _cast_to_python_objects(obj: Any, only_1d_for_numpy: bool, optimize_list_cas
         return encode_bio_seqrecord(obj), True
     elif config.BIOPYTHON_AVAILABLE and "Bio" in sys.modules and isinstance(obj, Structure):
         return encode_bio_structure(obj), True
-    elif config.MNE_AVAILABLE and "mne" in sys.modules and isinstance(obj, mne.io.BaseRaw):
-        return Biosignal().encode_example(obj), True
     elif isinstance(obj, pd.Series):
         return (
             _cast_to_python_objects(

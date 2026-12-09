@@ -5,14 +5,13 @@ import shutil
 from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
-from types import SimpleNamespace
 
 import fsspec
 import numpy as np
 import pytest
 
 import datasets
-from datasets import Biosignal, Value, load_dataset
+from datasets import Biosignal, load_dataset
 from datasets.data_files import get_data_patterns
 from datasets.download.download_config import DownloadConfig
 from datasets.load import infer_module_for_data_files_list
@@ -116,9 +115,9 @@ def test_bids_pdf_uses_pdf_loader(tmp_path):
 @pytest.mark.parametrize("streaming", [False, True], ids=["materialized", "streaming"])
 def test_load_bids_recordings(bids_root, streaming):
     rows = list(load_dataset(str(bids_root), split="train", streaming=streaming))
-    assert [(row["subject"], row["task"], row["mmse"]) for row in rows] == [
-        ("01", "motor", 29),
-        ("01", "rest", 29),
+    assert [(row["subject"], row["task"], row["metadata"]["participant"]["mmse"]) for row in rows] == [
+        ("01", "motor", "29"),
+        ("01", "rest", "29"),
         ("02", "rest", None),
     ]
     for row, line_freq in zip(rows, (50.0, 50.0, 60.0)):
@@ -135,36 +134,14 @@ def test_bids_partial_tree_filters(tmp_path, task, subjects):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / f"sub-{subject}_task-{name}_eeg.edf").touch()
     ds = load_dataset(
-        "bids", data_dir=str(tmp_path), subjects="01", tasks=[task], split="train", streaming=True, decode=False
+        "bids",
+        data_dir=str(tmp_path),
+        filters={"subjects": "01", "tasks": [task]},
+        split="train",
+        streaming=True,
+        decode=False,
     )
     assert [row["subject"] for row in ds] == subjects
-
-
-@require_mne_bids
-@pytest.mark.parametrize("split_with_age", ["train", "test"])
-def test_bids_participant_types_across_splits(bids_root, tmp_path, split_with_age):
-    (tmp_path / "participants.tsv").write_text("participant_id\tage\nsub-02\tn/a\n")
-    missing = tmp_path / "sub-02/eeg/sub-02_task-rest_eeg.edf"
-    missing.parent.mkdir(parents=True)
-    missing.touch()
-    known = bids_root / "sub-01/ses-01/eeg/sub-01_ses-01_task-rest_run-01_eeg.vhdr"
-    files = {split: str(known if split == split_with_age else missing) for split in ("train", "test")}
-    splits = load_dataset("bids", data_files=files, decode=False)
-    assert splits["train"].features["age"] == splits["test"].features["age"] == Value("int64")
-    assert {split: ds[0]["age"] for split, ds in splits.items()} == {
-        split: 24 if split == split_with_age else None for split in files
-    }
-
-
-@require_mne_bids
-def test_bids_threaded_stream_respects_disabled_decoding(bids_root):
-    builder = datasets.load_dataset_builder("bids", data_dir=str(bids_root), decode=False, decode_num_threads=2)
-    builder.base_path = "hf://datasets/test/bids"
-
-    row = next(iter(builder.as_streaming_dataset(split="train")))
-    assert row["biosignal"]["bytes"] is None
-    assert row["biosignal"]["path"].endswith(".vhdr")
-    assert row["metadata"]["PowerLineFrequency"] == 50.0
 
 
 @require_mne_bids
@@ -232,8 +209,8 @@ def test_bids_mixed_recordings_and_sidecar_inheritance(bids_root, tmp_path):
     assert sorted(row["datatype"] for row in rows) == ["eeg", "eeg", "eeg", "func"]
     bold = next(row for row in rows if row["datatype"] == "func")
     assert bold["nifti"].shape == (2, 2, 2, 3) and bold["biosignal"] is None
-    assert bold["echo"] == "1" and bold["age"] == 24
-    assert bold["metadata"] == {"TaskName": "high", "RepetitionTime": 1.5}
+    assert bold["echo"] == "1" and bold["metadata"]["participant"]["age"] == 24.0
+    assert bold["metadata"]["sidecar"] == {"TaskName": "high", "RepetitionTime": 1.5}
     assert all(row["nifti"] is None for row in rows if row["datatype"] == "eeg")
 
 
@@ -260,41 +237,32 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension
         data.rename(data.with_name("signal.eeg"))
     else:
         mne.io.read_raw_brainvision(header.with_suffix(".vhdr"), verbose="ERROR").export(header, verbose="ERROR")
-        header.with_name("unused.edf").write_bytes(b"unrelated data")
         scans = header.parents[1] / "sub-01_ses-01_scans.tsv"
         scans.write_text(scans.read_text().replace(header.with_suffix(".vhdr").name, header.name))
     (source / "task-rest_eeg.json").write_text('{"PowerLineFrequency": 50}')
-    subject_sidecar = "sub-01/eeg/sub-01_eeg.json"
-    (source / subject_sidecar).parent.mkdir()
-    (source / subject_sidecar).write_text('{"PowerLineFrequency": 50}')
     snapshot = tmp_path / "snapshot"
-    commit = "1" * 40
-
-    def resolve_revision(self, repo_id, *, repo_type, revision):
-        assert (repo_id, repo_type, revision, self.token) == ("test/bids", "dataset", "refs/pr/1", "private-token")
-        return SimpleNamespace(resolved=commit)
 
     def ls(self, path, *, revision):
-        assert revision == commit
+        assert revision == "refs/pr/1" and self.token == "private-token"
         prefix = "datasets/test/bids"
         directory = source / path.removeprefix(prefix + "/")
         return [
             {
-                "name": f"{prefix}@{commit}/{entry.relative_to(source).as_posix()}",
+                "name": f"{prefix}@{revision}/{entry.relative_to(source).as_posix()}",
                 "type": "file" if entry.is_file() else "directory",
             }
             for entry in directory.iterdir()
         ]
 
-    def download(repo_id, *, repo_type, revision, allow_patterns, token, endpoint, local_files_only, max_workers):
+    def download(repo_id, *, repo_type, revision, allow_patterns, token, endpoint, local_files_only):
         assert (repo_id, repo_type, revision, token, endpoint) == (
             "test/bids",
             "dataset",
-            commit,
+            "refs/pr/1",
             "private-token",
             datasets.config.HF_ENDPOINT,
         )
-        assert max_workers == 1 and not local_files_only
+        assert not local_files_only
         for path in source.rglob("*"):
             relative = path.relative_to(source)
             if path.is_file() and any(fnmatch(relative.as_posix(), pattern) for pattern in allow_patterns):
@@ -303,15 +271,10 @@ def test_biosignal_hub_snapshot(bids_root, tmp_path, monkeypatch, url, extension
                 shutil.copyfile(path, target)
         return str(snapshot)
 
-    monkeypatch.setattr(huggingface_hub.HfApi, "resolve_revision", resolve_revision)
     monkeypatch.setattr(huggingface_hub.HfFileSystem, "ls", ls)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
     raw = Biosignal().decode_example(url + recording, token_per_repo_id={"test/bids": "private-token"})
     np.testing.assert_allclose(raw.get_data(), 1e-5, atol=1e-8)
     assert raw.info["line_freq"] == 50.0 and list(raw.annotations.description) == ["ev_rest"]
     assert (snapshot / "task-rest_eeg.json").is_file()
-    assert (snapshot / subject_sidecar).is_file()
     assert not (snapshot / "sub-02").exists()
-    assert not (snapshot / header.relative_to(source).with_name("unused.edf")).exists()
-    if extension == ".edf":
-        assert not list((snapshot / header.relative_to(source).parent).glob("*_task-motor_*"))

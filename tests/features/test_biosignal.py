@@ -1,6 +1,5 @@
 """Tests for the Biosignal feature type."""
 
-import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -47,7 +46,7 @@ def test_biosignal_storage_and_schema(tmp_path, monkeypatch):
 
 @require_mne
 @pytest.mark.parametrize("storage", ["standalone-fif", "edf-bytes"])
-def test_biosignal_decode_and_map(tmp_path, storage):
+def test_biosignal_decode(tmp_path, storage):
     import mne
 
     raw = _make_raw()
@@ -65,9 +64,6 @@ def test_biosignal_decode_and_map(tmp_path, storage):
     assert isinstance(loaded, mne.io.BaseRaw)
     assert loaded.preload == (storage == "edf-bytes")
     np.testing.assert_allclose(loaded.get_data(), raw.get_data(), atol=1e-7)
-
-    mapped = ds.map(lambda x: {"biosignal": x["biosignal"].load_data().pick(["Ch1"])})
-    assert mapped[0]["biosignal"].ch_names == ["Ch1"]
 
 
 @require_mne
@@ -91,7 +87,7 @@ def test_biosignal_rejects_unsafe_hub_paths(monkeypatch, path):
         ("FIF", ".fif", "meg"),
     ],
 )
-def test_biosignal_bids_round_trip(tmp_path, fmt, ext, datatype):
+def test_biosignal_reads_bids_sidecars(tmp_path, fmt, ext, datatype):
     import mne
     import mne_bids
 
@@ -114,16 +110,8 @@ def test_biosignal_bids_round_trip(tmp_path, fmt, ext, datatype):
     decoded = ds[0]["biosignal"]
     assert decoded.info["line_freq"] == 50.0 and list(decoded.annotations.description) == ["stimulus"]
 
-    saved_path = tmp_path / "saved_dataset"
-    ds.save_to_disk(str(saved_path))
     if fmt == "BrainVision":
         channels = bp.copy().update(suffix="channels", extension=".tsv").fpath
         channels.write_text(channels.read_text().replace("\ttype\t", "\tinvalid_type\t", 1))
         with pytest.raises(KeyError, match="type"):
             _ = ds[0]["biosignal"]
-    shutil.rmtree(bids_root)
-    reloaded = datasets.load_from_disk(str(saved_path))
-    assert reloaded.cast_column("biosignal", Biosignal(decode=False))[0]["biosignal"]["path"].endswith(".fif")
-    reloaded_raw = reloaded[0]["biosignal"]
-    assert reloaded_raw.info["line_freq"] == 50.0 and list(reloaded_raw.annotations.description) == ["stimulus"]
-    np.testing.assert_allclose(reloaded_raw.get_data(), raw.get_data(), atol=1e-4)

@@ -21,7 +21,6 @@ import inspect
 import json
 import os
 import posixpath
-import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -53,6 +52,7 @@ from .data_files import (
     DataFilesPatternsDict,
     EmptyDatasetError,
     _is_bids_dataset,
+    _split_bids_path,
     get_data_patterns,
     sanitize_patterns,
 )
@@ -225,13 +225,11 @@ def infer_module_for_data_files_list(
     )
     if extensions_counter:
         if all(xbasename(filepath).startswith("sub-") for filepath in data_files_list) and any(
-            filepath.endswith((*_MODULE_TO_METADATA_EXTENSIONS["bids"], ".nii", ".nii.gz"))
-            for filepath in data_files_list
+            filepath.endswith(tuple(_MODULE_TO_METADATA_EXTENSIONS["bids"])) for filepath in data_files_list
         ):
-            matches = [re.match(r"^(?:(.*)[/\\])?sub-[A-Za-z0-9]+[/\\]", filepath) for filepath in data_files_list]
-            if all(matches) and all(
-                _is_bids_dataset(root, download_config=download_config)
-                for root in dict.fromkeys(m.group(1) or "" for m in matches)
+            splits = [_split_bids_path(filepath) for filepath in data_files_list]
+            if all(splits) and all(
+                _is_bids_dataset(root, download_config=download_config) for root in dict.fromkeys(r for r, _ in splits)
             ):
                 return "bids", {}
 
