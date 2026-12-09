@@ -943,6 +943,28 @@ NESTED_COMPARISON = [
             Features({"label": List({"type": Value("string"), "score": Value("float64")})}),
         ],
     ],
+    # List(Struct) with a null field in one part should align with List(Struct)
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("null")})}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+    ],
+    # Reversed order: List(Struct) with null field first
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("null")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+    ],
 ]
 
 
