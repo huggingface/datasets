@@ -49,6 +49,15 @@ def test_compression_filesystems(compression_fs_class, gz_file, bz2_file, lz4_fi
         assert f.read() == expected_file.read()
 
 
+def test_compression_filesystem_rejects_nonexistent_file(gz_file):
+    fs = fsspec.filesystem("gzip", fo=gz_file)
+    assert not fs.isfile("missing.txt")
+    with pytest.raises(FileNotFoundError):
+        fs.open("missing.txt")
+    with pytest.raises(FileNotFoundError):
+        fs.cat("missing.txt")
+
+
 @pytest.mark.parametrize("protocol", ["zip", "gzip"])
 def test_fs_isfile(protocol, zip_jsonl_path, jsonl_gz_path):
     compressed_file_paths = {"zip": zip_jsonl_path, "gzip": jsonl_gz_path}
