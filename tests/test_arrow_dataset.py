@@ -1467,6 +1467,32 @@ class BaseDatasetTest(TestCase):
                     with dset.map(lambda example: {"translation": example}) as dset:
                         self.assertEqual(dset[0], {"en": "aa", "fr": "cc", "translation": {"en": "aa", "fr": "cc"}})
 
+    def test_map_mixed_none_and_dict_outputs_raises(self, in_memory):
+        # https://github.com/huggingface/datasets/issues/7671
+        # Returning None for some examples and a dict for others used to crash (None first),
+        # silently drop the example (None in the middle) or silently discard the whole update (None last).
+        def drop_empty(example):
+            return None if example["text"] == "" else {"upper": example["text"].upper()}
+
+        def drop_empty_batched(batch):
+            return None if "" in batch["text"] else {"upper": [t.upper() for t in batch["text"]]}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for texts in (["", "b", "c"], ["a", "", "c"], ["a", "b", ""]):
+                with Dataset.from_dict({"text": texts}) as dset:
+                    with self._to(in_memory, tmp_dir, dset) as dset:
+                        with self.assertRaisesRegex(TypeError, "use `.filter\\(\\)`"):
+                            dset.map(drop_empty)
+                        with self.assertRaisesRegex(TypeError, "use `.filter\\(\\)`"):
+                            dset.map(drop_empty_batched, batched=True, batch_size=1)
+            # consistent outputs are unaffected
+            with Dataset.from_dict({"text": ["a", "b"]}) as dset:
+                with self._to(in_memory, tmp_dir, dset) as dset:
+                    with dset.map(drop_empty) as dset_test:
+                        self.assertEqual(dset_test["upper"], ["A", "B"])
+                    with dset.map(lambda example: None) as dset_test:
+                        self.assertEqual(dset_test.column_names, ["text"])
+
     def test_map_fn_kwargs(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
             with Dataset.from_dict({"id": range(10)}) as dset:
