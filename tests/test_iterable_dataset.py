@@ -2364,6 +2364,16 @@ def test_iterable_dataset_from_generator_with_shards():
     assert dataset.num_shards == len(shard_names)
 
 
+def test_iterable_dataset_from_generator_single_shard_mutating():
+    def generate_examples(files):
+        while files:
+            yield {"file": files.pop()}
+
+    dataset = IterableDataset.from_generator(generate_examples, gen_kwargs={"files": ["local-0"]})
+    assert list(dataset) == [{"file": "local-0"}]
+    assert list(dataset) == [{"file": "local-0"}]
+
+
 def test_iterable_dataset_to_pandas_preserves_declared_features():
     features = Features({"col": Value("int32")})
     dataset = Dataset.from_dict({"col": [0, None]}, features=features).to_iterable_dataset()
