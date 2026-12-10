@@ -19,6 +19,17 @@ if TYPE_CHECKING:
 
 logger = datasets.utils.logging.get_logger(__name__)
 
+
+def _hf_storage_options(storage_options: dict, protocol: str) -> dict:
+    """Fill in the Hub token for hf:// URIs.
+
+    Lance rejects a `None` token for `hf://` and expects a string, so an
+    anonymous user (no HF_TOKEN, not logged in) needs an empty one.
+    """
+    if protocol == "hf" and storage_options.get("token") is None:
+        storage_options["token"] = get_token() or ""
+    return storage_options
+
 MAGIC_BYTES_EXTENSION_AND_FEATURE_TYPES = [
     ("1A 45 DF A3", ".mkv", Video()),
     ("66 74 79 70 69 73 6F 6D", ".mp4", Video()),
@@ -120,10 +131,9 @@ class Lance(datasets.ArrowBasedBuilder, datasets.builder._CountableBuilderMixin)
         splits: list[datasets.SplitGenerator] = []
         for split_name, files in data_files.items():
             protocol = files[0].split("://", 1)[0]
-            storage_options = dict(dl_manager.download_config.storage_options.get(protocol, {}))
-            # lance doesn't allow "token": None for hf and expects a string
-            if protocol == "hf" and storage_options.get("token") is None:
-                storage_options["token"] = get_token()
+            storage_options = _hf_storage_options(
+                dict(dl_manager.download_config.storage_options.get(protocol, {})), protocol
+            )
 
             lance_dataset_uris = resolve_dataset_uris(files)
             if lance_dataset_uris:
