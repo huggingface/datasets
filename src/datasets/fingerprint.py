@@ -13,7 +13,7 @@ import xxhash
 
 from . import config
 from .naming import INVALID_WINDOWS_CHARACTERS_IN_PATH
-from .utils._dill import dumps
+from .utils._dill import dump
 from .utils.logging import get_logger
 
 
@@ -193,6 +193,17 @@ def get_temporary_cache_files_directory() -> str:
 #################
 
 
+class _HashWriter:
+    """A write-only file object that feeds what is written to a hash."""
+
+    def __init__(self, m):
+        self.m = m
+
+    def write(self, data) -> int:
+        self.m.update(data)
+        return len(data)
+
+
 class Hasher:
     """Hasher that accepts python objects as inputs."""
 
@@ -211,7 +222,11 @@ class Hasher:
 
     @classmethod
     def hash(cls, value: Any) -> str:
-        return cls.hash_bytes(dumps(value))
+        # Stream the pickle into the hash instead of building it in memory first (a
+        # dataset's table can be several GiB); the digest equals hash_bytes(dumps(value)).
+        m = xxhash.xxh64()
+        dump(value, _HashWriter(m))
+        return m.hexdigest()
 
     def update(self, value: Any) -> None:
         header_for_update = f"=={type(value)}=="

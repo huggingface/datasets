@@ -254,6 +254,14 @@ class HashingTest(TestCase):
         self.assertEqual(hash_few_chunks, hash_many_chunks)
         self.assertNotEqual(hash_few_chunks, hash_other_data)
 
+    def test_hash_streams_the_same_digest_as_hashing_the_pickle(self):
+        import pyarrow as pa
+
+        from datasets.utils._dill import dumps
+
+        for value in ["hello", Foo("hello"), InMemoryTable(pa.table({"text": pa.array(["a" * 40] * 600)}))]:
+            self.assertEqual(Hasher.hash(value), Hasher.hash_bytes(dumps(value)))
+
     def test_hash_update(self):
         hasher = Hasher()
         for x in ["hello", Foo("hello")]:
