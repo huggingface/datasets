@@ -7,7 +7,10 @@ import pytest
 
 import datasets.config
 from datasets import Audio, Dataset, DatasetDict, Features, IterableDatasetDict, Json, List, NamedSplit, Value, config
-from datasets.arrow_writer import get_arrow_writer_batch_size_from_features
+from datasets.arrow_writer import (
+    get_arrow_writer_batch_size_from_features,
+    get_writer_batch_size_from_data_size,
+)
 from datasets.features.image import Image
 from datasets.info import DatasetInfo
 from datasets.io.parquet import ParquetDatasetReader, ParquetDatasetWriter
@@ -299,6 +302,10 @@ def test_dataset_to_parquet_json_for_empty_struct(shared_datadir, tmp_path):
 )
 def test_get_arrow_writer_batch_size_from_features(feature, expected):
     assert get_arrow_writer_batch_size_from_features(feature) == expected
+
+
+def test_get_writer_batch_size_from_zero_byte_data():
+    assert get_writer_batch_size_from_data_size(5, 0) == config.DEFAULT_MAX_BATCH_SIZE
 
 
 def test_dataset_to_parquet_explicit_batch_size_with_null_column(tmp_path):
