@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import pickle
+import subprocess
 import sys
 import time
 from copy import deepcopy
@@ -2334,6 +2335,46 @@ def test_iterable_dataset_push_to_hub_max_shard_size_respects_num_proc_floor():
     kwargs_iterable = mock_iflatmap_unordered.call_args.kwargs["kwargs_iterable"]
     assert len(kwargs_iterable) == requested_num_proc
     assert {job_kwargs["num_shards"] for job_kwargs in kwargs_iterable} == {expected_num_shards}
+
+
+def test_iterable_dataset_from_generator_with_empty_torch_namespace(tmp_path):
+    torch_directory = tmp_path / "torch"
+    torch_directory.mkdir()
+    code = """
+import importlib.metadata
+import sys
+from importlib.machinery import PathFinder
+from unittest.mock import patch
+
+class TorchNamespaceFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "torch":
+            return PathFinder.find_spec(fullname, [sys.argv[1]])
+
+sys.path.insert(0, sys.argv[1])
+sys.meta_path.insert(0, TorchNamespaceFinder())
+metadata_version = importlib.metadata.version
+
+def version_without_torch_distribution(name):
+    if name == "torch":
+        raise importlib.metadata.PackageNotFoundError(name)
+    return metadata_version(name)
+
+with patch.object(importlib.metadata, "version", side_effect=version_without_torch_distribution):
+    from datasets import IterableDataset, config
+
+    print(list(IterableDataset.from_generator(lambda: iter([{"x": 1}]))))
+    assert not config.TORCH_AVAILABLE
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(tmp_path)],
+        env={**os.environ, "USE_TORCH": "AUTO", "USE_TF": "AUTO"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[{'x': 1}]"
 
 
 def test_iterable_dataset_from_generator():
