@@ -96,6 +96,12 @@ class SqlDatasetWriter:
 
         Caller is responsible for opening and closing the SQL connection.
         """
+        # An empty dataset makes the offset loop empty, so pandas never sees
+        # if_exists="replace" and an existing table keeps its rows. Write one empty
+        # frame on the caller side, before any worker pool. fail and append stay no-ops.
+        if len(self.dataset) == 0 and to_sql_kwargs.get("if_exists") == "replace":
+            return self._batch_sql((0, index, to_sql_kwargs))
+
         written = 0
 
         if self.num_proc is None or self.num_proc == 1:
