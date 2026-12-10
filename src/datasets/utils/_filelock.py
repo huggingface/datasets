@@ -45,19 +45,27 @@ class FileLock(FileLock_):
         path = os.path.abspath(os.path.expanduser(path))
         filename = os.path.basename(path)
         max_filename_length = cls.MAX_FILENAME_LENGTH
-        if issubclass(cls, UnixFileLock):
+        is_unix = issubclass(cls, UnixFileLock)
+        if is_unix:
             max_filename_length = min(max_filename_length, os.statvfs(os.path.dirname(path)).f_namemax)
         elif os.name == "nt":
             # Windows limits the total path to MAX_PATH (260) characters unless long paths are enabled,
             # so shorten the filename based on the length of the parent directory as well.
             max_path_length = 259  # 260 minus the terminating null character
             max_filename_length = min(max_filename_length, max(0, max_path_length - len(os.path.dirname(path)) - 1))
-        if len(filename) > max_filename_length:
+        filename_length = len(os.fsencode(filename)) if is_unix else len(filename)
+        if filename_length > max_filename_length:
             dirname = os.path.dirname(path)
             hashed_filename = str(hash(filename))
-            new_filename = (
-                filename[: max_filename_length - len(hashed_filename) - 8] + "..." + hashed_filename + ".lock"
-            )
+            suffix = f"...{hashed_filename}.lock"
+            if is_unix:
+                prefix_budget = max(0, max_filename_length - len(os.fsencode(suffix)))
+                prefix_length = min(len(filename), prefix_budget)
+                while prefix_length > 0 and len(os.fsencode(filename[:prefix_length])) > prefix_budget:
+                    prefix_length -= 1
+            else:
+                prefix_length = max_filename_length - len(hashed_filename) - 8
+            new_filename = filename[:prefix_length] + suffix
             return os.path.join(dirname, new_filename)
         else:
             return path

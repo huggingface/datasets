@@ -1,5 +1,8 @@
 import os
 
+import pytest
+from filelock import UnixFileLock
+
 from datasets.utils._filelock import FileLock
 
 
@@ -22,3 +25,13 @@ def test_long_dirname_windows(tmpdir):
     assert lock.lock_file.endswith(".lock")
     if os.name == "nt":
         assert len(lock.lock_file) <= 259
+
+
+def test_long_unicode_filename(tmpdir):
+    if not issubclass(FileLock, UnixFileLock):
+        pytest.skip("Unix filename limits are measured in encoded bytes")
+
+    filename = "🧪" * 70 + ".lock"
+    lock = FileLock(str(tmpdir / filename))
+    with lock:
+        assert len(os.fsencode(os.path.basename(lock.lock_file))) <= os.statvfs(tmpdir).f_namemax
