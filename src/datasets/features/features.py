@@ -2505,16 +2505,40 @@ def _is_null_feature(feature) -> bool:
     return False
 
 
+def _wrap_sequence_feature(seq: Sequence | LargeList, inner: Any) -> Sequence | LargeList:
+    if isinstance(seq, List):
+        return List(inner, length=seq.length)
+    if isinstance(seq, LargeList):
+        return LargeList(inner)
+    return Sequence(inner, length=seq.length)
+
+
+def _align_feature_pair(first: Any, second: Any) -> Any:
+    if _is_null_feature(first):
+        return second
+    if _is_null_feature(second):
+        return first
+    if isinstance(first, dict) and isinstance(second, dict):
+        return _align_features([first, second])[0]
+    if (
+        isinstance(first, (Sequence, LargeList))
+        and isinstance(second, (Sequence, LargeList))
+        and type(first) is type(second)
+        and getattr(first, "length", -1) == getattr(second, "length", -1)
+    ):
+        return _wrap_sequence_feature(first, _align_feature_pair(first.feature, second.feature))
+    return first
+
+
 def _align_features(features_list: list[Features]) -> list[Features]:
     """Align dictionaries of features so that the keys that are found in multiple dictionaries share the same feature."""
     name2feature = {}
     for features in features_list:
         for k, v in features.items():
-            if k in name2feature and isinstance(v, dict):
-                # Recursively align features.
-                name2feature[k] = _align_features([name2feature[k], v])[0]
-            elif k not in name2feature or _is_null_feature(name2feature[k]):
+            if k not in name2feature:
                 name2feature[k] = v
+            else:
+                name2feature[k] = _align_feature_pair(name2feature[k], v)
 
     return [Features({k: name2feature[k] for k in features.keys()}) for features in features_list]
 
@@ -2528,14 +2552,30 @@ def _check_if_features_can_be_aligned(features_list: list[Features]):
     name2feature = {}
     for features in features_list:
         for k, v in features.items():
-            if k not in name2feature or _is_null_feature(name2feature[k]):
+            if k not in name2feature:
                 name2feature[k] = v
+            else:
+                name2feature[k] = _align_feature_pair(name2feature[k], v)
 
     for features in features_list:
         for k, v in features.items():
             if isinstance(v, dict) and isinstance(name2feature[k], dict):
                 # Deep checks for structure.
                 _check_if_features_can_be_aligned([name2feature[k], v])
+            elif (
+                not _is_null_feature(v)
+                and isinstance(v, (Sequence, LargeList))
+                and isinstance(name2feature[k], (Sequence, LargeList))
+                and type(v) is type(name2feature[k])
+                and getattr(v, "length", -1) == getattr(name2feature[k], "length", -1)
+                and isinstance(v.feature, (dict, Sequence, LargeList))
+            ):
+                try:
+                    _check_if_features_can_be_aligned([{"_": name2feature[k].feature}, {"_": v.feature}])
+                except ValueError as err:
+                    raise ValueError(
+                        f'The features can\'t be aligned because the key {k} of features {features} has unexpected type - {v} (expected either {name2feature[k]} or Value("null").'
+                    ) from err
             elif not _is_null_feature(v) and name2feature[k] != v:
                 raise ValueError(
                     f'The features can\'t be aligned because the key {k} of features {features} has unexpected type - {v} (expected either {name2feature[k]} or Value("null").'
