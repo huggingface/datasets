@@ -4355,7 +4355,21 @@ class IterableDataset(DatasetInfoMixin):
         Returns:
             `IterableDataset`
         """
-        return self.map(partial(add_column_fn, name=name, column=column), with_indices=True)
+        # Infer features for the new column and merge with existing features.
+        # This mirrors Dataset.add_column (arrow_dataset.py) which preserves
+        # existing features and updates them with the new column's feature.
+        new_column_table = pa.Table.from_pydict({name: column})
+        new_features = Features.from_arrow_schema(new_column_table.schema)
+        if self._info.features is not None:
+            merged_features = self._info.features.copy()
+            merged_features.update(new_features)
+        else:
+            merged_features = new_features
+        return self.map(
+            partial(add_column_fn, name=name, column=column),
+            with_indices=True,
+            features=merged_features,
+        )
 
     def rename_column(self, original_column_name: str, new_column_name: str) -> "IterableDataset":
         """
