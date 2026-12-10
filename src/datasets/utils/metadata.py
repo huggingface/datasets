@@ -145,7 +145,7 @@ class MetadataConfigs(dict[str, dict[str, Any]]):
             if not isinstance(metadata_configs, list):
                 raise ValueError(f"Expected {cls.FIELD_NAME} to be a list, but got '{metadata_configs}'")
             for metadata_config in metadata_configs:
-                if "config_name" not in metadata_config:
+                if "config_name" not in metadata_config or not isinstance(metadata_config["config_name"], str):
                     raise ValueError(
                         f"Each config must include `config_name` field with a string name of a config, "
                         f"but got {metadata_config}. "
