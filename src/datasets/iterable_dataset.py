@@ -1,15 +1,16 @@
 import asyncio
+import concurrent.futures
 import contextlib
-import copy
 import inspect
 import itertools
-import multiprocessing.pool
 import re
 import sys
 import tempfile
+import threading
+import time
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import partial
 from itertools import cycle, islice
@@ -30,8 +31,9 @@ from huggingface_hub import (
     HfFileSystem,
     HfFileSystemResolvedPath,
 )
+from huggingface_hub.errors import BucketNotFoundError
+from huggingface_hub.hf_file_system import HfFileSystemResolvedBucketPath, HfFileSystemResolvedRepositoryPath
 from huggingface_hub.utils import RepositoryNotFoundError
-from packaging import version
 
 from . import __version__, config
 from .arrow_dataset import Dataset, DatasetInfoMixin, _push_to_bucket, _push_to_repo
@@ -77,15 +79,6 @@ from .utils.sharding import _merge_gen_kwargs, _number_of_shards_in_gen_kwargs, 
 from .utils.typing import PathLike
 
 
-if config.HF_HUB_VERSION >= version.parse("1.6.0"):
-    from huggingface_hub.errors import BucketNotFoundError
-    from huggingface_hub.hf_file_system import HfFileSystemResolvedBucketPath, HfFileSystemResolvedRepositoryPath
-
-else:
-    BucketNotFoundError = None
-    HfFileSystemResolvedBucketPath = None
-    HfFileSystemResolvedRepositoryPath = HfFileSystemResolvedPath
-
 if TYPE_CHECKING:
     import sqlite3
 
@@ -104,15 +97,19 @@ def identity_func(x):
     return x
 
 
-def _rename_columns_fn(example: dict, column_mapping: dict[str, str]):
-    if any(col not in example for col in column_mapping):
+def _rename_columns_fn(example: Union[dict, pa.Table], column_mapping: dict[str, str]):
+    column_names = example.column_names if isinstance(example, pa.Table) else example
+    if any(col not in column_names for col in column_mapping):
         raise ValueError(
-            f"Error when renaming {list(column_mapping)} to {list(column_mapping.values())}: columns {set(column_mapping) - set(example)} are not in the dataset."
+            f"Error when renaming {list(column_mapping)} to {list(column_mapping.values())}: columns {set(column_mapping) - set(column_names)} are not in the dataset."
         )
-    if any(col in example for col in column_mapping.values()):
+    if any(col in column_names for col in column_mapping.values()):
         raise ValueError(
-            f"Error when renaming {list(column_mapping)} to {list(column_mapping.values())}: columns {set(example) - set(column_mapping.values())} are already in the dataset."
+            f"Error when renaming {list(column_mapping)} to {list(column_mapping.values())}: columns {set(column_names) - set(column_mapping.values())} are already in the dataset."
         )
+    if isinstance(example, pa.Table):
+        # the output of a function applied to a table replaces the input table, so it must contain every column
+        return example.rename_columns([column_mapping.get(col, col) for col in example.column_names])
     return {
         new_column_name: example[original_column_name]
         for original_column_name, new_column_name in column_mapping.items()
@@ -142,6 +139,14 @@ def _examples_to_batch(examples: list[dict[str, Any]]) -> dict[str, list]:
     # when an example is missing a column, we set the value to None with .get()
     arrays = [[example.get(col) for example in examples] for col in cols]
     return dict(zip(cols, arrays))
+
+
+def _split_evenly(total: int, num_parts: int, part: int) -> tuple[int, int]:
+    """Return the `[start, end)` range of `part` when splitting `range(total)` into `num_parts` contiguous parts whose
+    sizes differ by at most one, the first parts being the larger ones."""
+    div, mod = divmod(total, num_parts)
+    start = div * part + min(part, mod)
+    return start, start + div + (part < mod)
 
 
 def _batch_to_examples(batch: dict[str, list]) -> Iterator[dict[str, Any]]:
@@ -187,6 +192,8 @@ def shift_ex_examples_rngs(ex_iterable: "_BaseExamplesIterable", value: int) -> 
     """We need to go through the ex_iterables recursively, create a new seed and return a new iterable, then set it to the containing ex_iterable."""
 
     def set_seed_recursively(ex_iterable):
+        # Keep the original pipeline's children and RNGs for subsequent iterations.
+        ex_iterable = copy(ex_iterable)
         if hasattr(ex_iterable, "shift_rngs"):
             ex_iterable = ex_iterable.shift_rngs(value)
         if hasattr(ex_iterable, "ex_iterable"):
@@ -196,6 +203,40 @@ def shift_ex_examples_rngs(ex_iterable: "_BaseExamplesIterable", value: int) -> 
         return ex_iterable
 
     return set_seed_recursively(ex_iterable)
+
+
+def _copy_ex_iterables_tree(ex_iterable: "_BaseExamplesIterable") -> "_BaseExamplesIterable":
+    """Shallow-copy every node of the ex_iterables tree.
+
+    Datasets derived from the same dataset (e.g. `ds.skip(n)` and `ds.take(n)`) share its ex_iterables.
+    `_init_state_dict()` replaces a node's state dict, so without a copy, preparing one of them for iteration
+    would detach the state dict that another one's running iterator is still updating.
+    """
+    ex_iterable = copy(ex_iterable)
+    if hasattr(ex_iterable, "ex_iterable"):
+        ex_iterable.ex_iterable = _copy_ex_iterables_tree(ex_iterable.ex_iterable)
+    if hasattr(ex_iterable, "ex_iterables"):
+        ex_iterable.ex_iterables = [_copy_ex_iterables_tree(ei) for ei in ex_iterable.ex_iterables]
+    return ex_iterable
+
+
+_PRIMITIVE_TYPES = (int, float, bool, str, bytes, type(None))
+
+
+def _fast_copy(state):
+    """Fast acyclic copy of state_dict data structures, bypassing slow pickle/deepcopy introspection."""
+    # Use type() instead of isinstance() for 2x faster type checks
+    state_type = type(state)
+    if state_type in _PRIMITIVE_TYPES:
+        return state
+    elif state_type is list:
+        return [v if type(v) in _PRIMITIVE_TYPES else _fast_copy(v) for v in state]
+    elif state_type is dict:
+        return {k: (v if type(v) in _PRIMITIVE_TYPES else _fast_copy(v)) for k, v in state.items()}
+    elif state_type is tuple:
+        return tuple(v if type(v) in _PRIMITIVE_TYPES else _fast_copy(v) for v in state)
+    else:
+        return deepcopy(state)
 
 
 class _BaseExamplesIterable:
@@ -266,14 +307,23 @@ class _BaseExamplesIterable:
                 for i in range(len(state)):
                     state[i] = _inner_load_state_dict(state[i], new_state[i])
                 return state
-            return new_state
+            return deepcopy(new_state)
 
+        self._init_state_dict()
         return _inner_load_state_dict(self._state_dict, state_dict)
 
     def state_dict(self) -> dict:
-        if self._state_dict:
-            return copy.deepcopy(self._state_dict)
+        if self._state_dict is not None:
+            return _fast_copy(self._state_dict)
         raise RuntimeError("State dict is not initialized, please call ex_iterable._init_state_dict() first.")
+
+    @property
+    def sleep_on_threads_shutdown(self):
+        if hasattr(self, "_sleep_on_threads_shutdown"):
+            return self._sleep_on_threads_shutdown
+        else:
+            ex_iterables = [self.ex_iterable] if hasattr(self, "ex_iterable") else self.ex_iterables
+            return any(ex_iterable.sleep_on_threads_shutdown for ex_iterable in ex_iterables)
 
 
 class ExamplesIterable(_BaseExamplesIterable):
@@ -282,6 +332,7 @@ class ExamplesIterable(_BaseExamplesIterable):
         generate_examples_fn: Callable[..., Iterator[tuple[Key, dict]]],
         kwargs: dict,
         generate_more_kwargs_fn: Optional[Callable[..., Iterator[dict]]] = None,
+        sleep_on_threads_shutdown: bool = False,
     ):
         super().__init__()
         self.generate_examples_fn = generate_examples_fn
@@ -289,6 +340,9 @@ class ExamplesIterable(_BaseExamplesIterable):
 
         # for resharding
         self.generate_more_kwargs_fn = generate_more_kwargs_fn
+
+        # for threads shutdowns
+        self._sleep_on_threads_shutdown = sleep_on_threads_shutdown
 
     def _init_state_dict(self) -> dict:
         self._state_dict = {"shard_idx": 0, "shard_example_idx": 0, "type": self.__class__.__name__}
@@ -309,8 +363,9 @@ class ExamplesIterable(_BaseExamplesIterable):
     def shuffle_data_sources(self, generator: np.random.Generator) -> "ExamplesIterable":
         return ExamplesIterable(
             self.generate_examples_fn,
-            _shuffle_gen_kwargs(copy.deepcopy(generator), self.kwargs),
+            _shuffle_gen_kwargs(deepcopy(generator), self.kwargs),
             self.generate_more_kwargs_fn,
+            self.sleep_on_threads_shutdown,
         )
 
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "ExamplesIterable":
@@ -318,12 +373,19 @@ class ExamplesIterable(_BaseExamplesIterable):
         gen_kwargs_list = _split_gen_kwargs(self.kwargs, max_num_jobs=self.num_shards)
         shard_indices = self.split_shard_indices_by_worker(num_shards, index, contiguous=contiguous)
         requested_gen_kwargs = _merge_gen_kwargs([gen_kwargs_list[i] for i in shard_indices])
-        return ExamplesIterable(self.generate_examples_fn, requested_gen_kwargs, self.generate_more_kwargs_fn)
+        return ExamplesIterable(
+            self.generate_examples_fn,
+            requested_gen_kwargs,
+            self.generate_more_kwargs_fn,
+            self.sleep_on_threads_shutdown,
+        )
 
     def reshard_data_sources(self) -> "ExamplesIterable":
         """Split shars into more shards if possible."""
         if not self.generate_more_kwargs_fn:
-            return ExamplesIterable(self.generate_examples_fn, self.kwargs, self.generate_more_kwargs_fn)
+            return ExamplesIterable(
+                self.generate_examples_fn, self.kwargs, self.generate_more_kwargs_fn, self.sleep_on_threads_shutdown
+            )
         gen_kwargs_list = _split_gen_kwargs(self.kwargs, max_num_jobs=self.num_shards)
         new_gen_kwargs = _merge_gen_kwargs(
             [
@@ -332,7 +394,9 @@ class ExamplesIterable(_BaseExamplesIterable):
                 for new_gen_kwargs in self.generate_more_kwargs_fn(**gen_kwargs)
             ]
         )
-        return ExamplesIterable(self.generate_examples_fn, new_gen_kwargs, self.generate_more_kwargs_fn)
+        return ExamplesIterable(
+            self.generate_examples_fn, new_gen_kwargs, self.generate_more_kwargs_fn, self.sleep_on_threads_shutdown
+        )
 
     @property
     def num_shards(self) -> int:
@@ -345,6 +409,7 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
         generate_tables_fn: Callable[..., Iterator[tuple[Key, pa.Table]]],
         kwargs: dict,
         generate_more_kwargs_fn: Optional[Callable[..., Iterator[dict]]] = None,
+        sleep_on_threads_shutdown: bool = False,
     ):
         super().__init__()
         self.generate_tables_fn = generate_tables_fn
@@ -352,6 +417,9 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
 
         # for resharding
         self.generate_more_kwargs_fn = generate_more_kwargs_fn
+
+        # for threads shutdowns
+        self._sleep_on_threads_shutdown = sleep_on_threads_shutdown
 
     @property
     def iter_arrow(self):
@@ -401,7 +469,10 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "ArrowExamplesIterable":
         return ArrowExamplesIterable(
-            self.generate_tables_fn, _shuffle_gen_kwargs(copy.deepcopy(generator), self.kwargs), generator
+            self.generate_tables_fn,
+            _shuffle_gen_kwargs(deepcopy(generator), self.kwargs),
+            self.generate_more_kwargs_fn,
+            self.sleep_on_threads_shutdown,
         )
 
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "ArrowExamplesIterable":
@@ -409,7 +480,9 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
         gen_kwargs_list = _split_gen_kwargs(self.kwargs, max_num_jobs=self.num_shards)
         shard_indices = self.split_shard_indices_by_worker(num_shards, index, contiguous=contiguous)
         requested_gen_kwargs = _merge_gen_kwargs([gen_kwargs_list[i] for i in shard_indices])
-        return ArrowExamplesIterable(self.generate_tables_fn, requested_gen_kwargs)
+        return ArrowExamplesIterable(
+            self.generate_tables_fn, requested_gen_kwargs, self.generate_more_kwargs_fn, self.sleep_on_threads_shutdown
+        )
 
     def reshard_data_sources(self) -> "ArrowExamplesIterable":
         """Split shars into more shards if possible."""
@@ -423,7 +496,9 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
                 for new_gen_kwargs in self.generate_more_kwargs_fn(**gen_kwargs)
             ]
         )
-        return ArrowExamplesIterable(self.generate_tables_fn, new_gen_kwargs, self.generate_more_kwargs_fn)
+        return ArrowExamplesIterable(
+            self.generate_tables_fn, new_gen_kwargs, self.generate_more_kwargs_fn, self.sleep_on_threads_shutdown
+        )
 
     @property
     def num_shards(self) -> int:
@@ -495,11 +570,15 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
         chunks_buffer_size = 0
         num_chunks_to_skip = self._state_dict["num_chunks_since_previous_state"] if self._state_dict else 0
         chunk_length_to_crop = self._state_dict["cropped_chunk_length"] if self._state_dict else 0
+        num_chunks_since_checkpoint = 0
         if self._state_dict:
             previous_state = self.ex_iterable.state_dict()
             self._state_dict["previous_state"] = previous_state
         for key, pa_table in iterator:
             for num_chunks_since_previous_state, chunk in enumerate(pa_table.to_reader(max_chunksize=self.batch_size)):
+                # Recount from previous_state, including skipped and empty chunks. Adding buffer
+                # entries to the saved count would count a restored partial chunk twice.
+                num_chunks_since_checkpoint += 1
                 if num_chunks_to_skip > 1:
                     num_chunks_to_skip -= 1
                     continue
@@ -524,7 +603,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                     new_key = "_".join(str(_key) for _key in keys_buffer)
                     if self._state_dict:
                         self._state_dict["batch_idx"] += 1
-                        self._state_dict["num_chunks_since_previous_state"] += len(chunks_buffer)
+                        self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_checkpoint
                         self._state_dict["cropped_chunk_length"] = 0
                     yield new_key, pa.Table.from_batches(chunks_buffer)
                     keys_buffer = []
@@ -533,6 +612,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                     if self._state_dict:
                         self._state_dict["previous_state"] = previous_state
                         self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_previous_state + 1
+                        num_chunks_since_checkpoint = num_chunks_since_previous_state + 1
                 else:
                     cropped_chunk_length = self.batch_size - chunks_buffer_size
                     keys_buffer.append(f"{key}[:{cropped_chunk_length}]")
@@ -540,7 +620,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                     new_key = "_".join(str(_key) for _key in keys_buffer)
                     if self._state_dict:
                         self._state_dict["batch_idx"] += 1
-                        self._state_dict["num_chunks_since_previous_state"] += len(chunks_buffer)
+                        self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_checkpoint
                         self._state_dict["cropped_chunk_length"] = cropped_chunk_length
                     yield new_key, pa.Table.from_batches(chunks_buffer)
                     keys_buffer = [f"{key}[{cropped_chunk_length}:]"]
@@ -549,6 +629,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                     if self._state_dict:
                         self._state_dict["previous_state"] = previous_state
                         self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_previous_state
+                        num_chunks_since_checkpoint = num_chunks_since_previous_state + 1
             if self._state_dict:
                 previous_state = self.ex_iterable.state_dict()
         if not self.drop_last_batch and chunks_buffer:
@@ -559,6 +640,12 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                 self._state_dict["num_chunks_since_previous_state"] = 0
                 self._state_dict["cropped_chunk_length"] = 0
             yield new_key, pa.Table.from_batches(chunks_buffer)
+
+        if self.drop_last_batch and self._state_dict:
+            # Exhaustion consumes the discarded tail as well as the yielded batches.
+            self._state_dict["previous_state"] = self.ex_iterable.state_dict()
+            self._state_dict["num_chunks_since_previous_state"] = 0
+            self._state_dict["cropped_chunk_length"] = 0
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "RebatchedArrowExamplesIterable":
         return RebatchedArrowExamplesIterable(
@@ -747,9 +834,10 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
             ex_iterable_idx = next_ex_iterable_idx
 
     def _init_state_dict(self) -> dict:
+        for ex_iterable in self.ex_iterables:
+            ex_iterable._init_state_dict()
         self._state_dict = {
             "ex_iterable_idx": 0,
-            "ex_iterables": [ex_iterable._init_state_dict() for ex_iterable in self.ex_iterables],
             "previous_states": [None] * len(self.ex_iterables),
             "is_exhausted": [False] * len(self.ex_iterables),
             "type": self.__class__.__name__,
@@ -764,43 +852,72 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
             for i in range(len(self.ex_iterables)):
                 if self._state_dict["previous_states"][i] is not None:
                     self.ex_iterables[i].load_state_dict(self._state_dict["previous_states"][i])
+            previous_states = [ex_iterable.state_dict() for ex_iterable in self.ex_iterables]
         iterators = [ex_iterable.iter_arrow() for ex_iterable in self.ex_iterables]
+
+        # Pre-populate futures for next samples from each iterator using threads for prefetching
+        def fetch_next_sample(iterator):
+            return next(iterator, False)
+
+        # Use ThreadPoolExecutor to fetch next samples in parallel
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(self.ex_iterables))
+        futures = [executor.submit(fetch_next_sample, iterator) for iterator in iterators]
 
         indices_iterator = self._get_indices_iterator()
 
         is_exhausted = (
             np.array(self._state_dict["is_exhausted"]) if self._state_dict else np.full(len(self.ex_iterables), False)
         )
-        for i in indices_iterator:
-            # if the stopping criteria is met, break the main for loop
-            if self.bool_strategy_func(is_exhausted):
-                break
-            # Skip exhausted iterators if we sample without replacement
-            if is_exhausted[i] and self.stopping_strategy in ["all_exhausted_without_replacement"]:
-                continue
-            # let's pick one example from the iterator at index i
-            if nexts[i] is None:
-                nexts[i] = next(iterators[i], False)
-            result = nexts[i]
-            if self._state_dict:
-                self._state_dict["previous_states"][i] = deepcopy(self._state_dict["ex_iterables"][i])
-            nexts[i] = next(iterators[i], False)
-
-            # the iterator is exhausted
-            if nexts[i] is False:
-                is_exhausted[i] = True
-                if self._state_dict:
-                    self._state_dict["is_exhausted"][i] = True
-                # we reset it in case the stopping crtieria isn't met yet and we sample with replacement
-                if self.stopping_strategy not in ["all_exhausted_without_replacement"]:
-                    nexts[i] = None
+        try:
+            for i in indices_iterator:
+                # if the stopping criteria is met, break the main for loop
+                if self.bool_strategy_func(is_exhausted):
+                    break
+                # Skip exhausted iterators if we sample without replacement
+                if is_exhausted[i] and self.stopping_strategy in ["all_exhausted_without_replacement"]:
+                    continue
+                # let's pick one example from the iterator at index i
+                # Resolve the future to get the current sample
+                if nexts[i] is None:
+                    nexts[i] = futures[i].result()
                     if self._state_dict:
-                        self._state_dict["ex_iterables"][i] = self.ex_iterables[i]._init_state_dict()
-                        self._state_dict["previous_states"][i] = None
-                    iterators[i] = self.ex_iterables[i]._iter_arrow()
+                        self._state_dict["previous_states"][i] = previous_states[i]
+                        previous_states[i] = self.ex_iterables[i].state_dict()
+                    futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                result = nexts[i]
+                # Fetch the next sample for this iterator (prefetching)
+                nexts[i] = futures[i].result()
+                if self._state_dict:
+                    self._state_dict["previous_states"][i] = previous_states[i]
+                    previous_states[i] = self.ex_iterables[i].state_dict()
 
-            if result is not False:
-                yield result
+                if nexts[i] is not False:
+                    futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                else:
+                    # the iterator is exhausted
+                    is_exhausted[i] = True
+                    if self._state_dict:
+                        self._state_dict["is_exhausted"][i] = True
+                    # we reset it in case the stopping criteria isn't met yet
+                    if self.stopping_strategy not in ["all_exhausted_without_replacement"]:
+                        if self._state_dict:
+                            self.ex_iterables[i]._init_state_dict()
+                            previous_states[i] = self.ex_iterables[i].state_dict()
+                            self._state_dict["previous_states"][i] = None
+                        iterators[i] = self.ex_iterables[i].iter_arrow()
+                        nexts[i] = None
+                        futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                if result is not False:
+                    yield result
+        finally:
+            # Related to https://github.com/apache/arrow/issues/45214
+            for future in futures:
+                future.result()
+            while iterators:
+                iterator = iterators.pop()
+                del iterator
+            if any(ex_iterable.sleep_on_threads_shutdown for ex_iterable in self.ex_iterables):
+                time.sleep(config.SLEEP_TIME_ON_THREADS_SHUTDOWN)
 
     def __iter__(self):
         # we use this to buffer one example of each iterator to know if an iterator is exhausted
@@ -810,41 +927,73 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
             for i in range(len(self.ex_iterables)):
                 if self._state_dict["previous_states"][i] is not None:
                     self.ex_iterables[i].load_state_dict(self._state_dict["previous_states"][i])
+            previous_states = [ex_iterable.state_dict() for ex_iterable in self.ex_iterables]
         iterators = [iter(ex_iterable) for ex_iterable in self.ex_iterables]
+
+        # Pre-populate futures for next samples from each iterator using threads for prefetching
+        def fetch_next_sample(iterator):
+            return next(iterator, False)
+
+        # Use ThreadPoolExecutor to fetch next samples in parallel
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(self.ex_iterables))
+        futures = [executor.submit(fetch_next_sample, iterator) for iterator in iterators]
 
         indices_iterator = self._get_indices_iterator()
 
         is_exhausted = (
             np.array(self._state_dict["is_exhausted"]) if self._state_dict else np.full(len(self.ex_iterables), False)
         )
-        for i in indices_iterator:
-            # if the stopping criteria is met, break the main for loop
-            if self.bool_strategy_func(is_exhausted):
-                break
-            # let's pick one example from the iterator at index i
-            if is_exhausted[i] and self.stopping_strategy in ["all_exhausted_without_replacement"]:
-                continue
-            if nexts[i] is None:
-                nexts[i] = next(iterators[i], False)
-            result = nexts[i]
-            if self._state_dict:
-                self._state_dict["previous_states"][i] = deepcopy(self._state_dict["ex_iterables"][i])
-            nexts[i] = next(iterators[i], False)
-
-            # the iterator is exhausted
-            if nexts[i] is False:
-                is_exhausted[i] = True
-                if self._state_dict:
-                    self._state_dict["is_exhausted"][i] = True
-                # we reset it in case the stopping crtieria isn't met yet
-                if self.stopping_strategy not in ["all_exhausted_without_replacement"]:
-                    nexts[i] = None
+        try:
+            for i in indices_iterator:
+                # if the stopping criteria is met, break the main for loop
+                if self.bool_strategy_func(is_exhausted):
+                    break
+                # Skip exhausted iterators if we sample without replacement
+                if is_exhausted[i] and self.stopping_strategy in ["all_exhausted_without_replacement"]:
+                    continue
+                # let's pick one example from the iterator at index i
+                # Resolve the future to get the current sample
+                if nexts[i] is None:
+                    nexts[i] = futures[i].result()
                     if self._state_dict:
-                        self._state_dict["ex_iterables"][i] = self.ex_iterables[i]._init_state_dict()
-                        self._state_dict["previous_states"][i] = None
-                    iterators[i] = iter(self.ex_iterables[i])
-            if result is not False:
-                yield result
+                        self._state_dict["previous_states"][i] = previous_states[i]
+                        previous_states[i] = self.ex_iterables[i].state_dict()
+                    futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                result = nexts[i]
+                # Fetch the next sample for this iterator (prefetching)
+                nexts[i] = futures[i].result()
+                if self._state_dict:
+                    self._state_dict["previous_states"][i] = previous_states[i]
+                    previous_states[i] = self.ex_iterables[i].state_dict()
+
+                if nexts[i] is not False:
+                    futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                else:
+                    # the iterator is exhausted
+                    is_exhausted[i] = True
+                    if self._state_dict:
+                        self._state_dict["is_exhausted"][i] = True
+                    # we reset it in case the stopping criteria isn't met yet
+                    if self.stopping_strategy not in ["all_exhausted_without_replacement"]:
+                        if self._state_dict:
+                            self.ex_iterables[i]._init_state_dict()
+                            previous_states[i] = self.ex_iterables[i].state_dict()
+                            self._state_dict["previous_states"][i] = None
+                        iterators[i] = iter(self.ex_iterables[i])
+                        nexts[i] = None
+                        futures[i] = executor.submit(fetch_next_sample, iterators[i])
+                if result is not False:
+                    yield result
+        finally:
+            # Related to https://github.com/apache/arrow/issues/45214
+            for future in futures:
+                future.result()
+            while iterators:
+                iterator = iterators.pop()
+                del iterator
+            executor.shutdown(wait=True)
+            if any(ex_iterable.sleep_on_threads_shutdown for ex_iterable in self.ex_iterables):
+                time.sleep(config.SLEEP_TIME_ON_THREADS_SHUTDOWN)
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "CyclingMultiSourcesExamplesIterable":
         """Shuffle each underlying examples iterable."""
@@ -1079,7 +1228,7 @@ class HorizontallyConcatenatedMultiSourcesExamplesIterable(_BaseExamplesIterable
                         new_pa_table = table
                     else:
                         for name, col in zip(table.column_names, table.columns):
-                            new_pa_table = pa_table.append_column(name, col)
+                            new_pa_table = new_pa_table.append_column(name, col)
                 new_key = "_".join(str(key) for key in keys)
                 yield new_key, new_pa_table
             else:
@@ -1168,10 +1317,11 @@ class RandomlyCyclingMultiSourcesExamplesIterable(CyclingMultiSourcesExamplesIte
                     yield int(i)
 
     def _init_state_dict(self) -> dict:
+        for ex_iterable in self.ex_iterables:
+            ex_iterable._init_state_dict()
         self._state_dict = {
             "bit_generator_state": self.generator.bit_generator.state,
             "bit_generator_index_offset": 0,
-            "ex_iterables": [ex_iterable._init_state_dict() for ex_iterable in self.ex_iterables],
             "previous_states": [None] * len(self.ex_iterables),
             "is_exhausted": [False] * len(self.ex_iterables),
             "type": self.__class__.__name__,
@@ -1243,6 +1393,37 @@ def _table_output_to_arrow(output) -> pa.Table:
     return output
 
 
+def _shutdown_async_map_tasks(
+    loop: asyncio.AbstractEventLoop, tasks: list[asyncio.Task], *, owned_loop: bool = False
+) -> None:
+    """Cancel the tasks still in flight from an async map, and close the event loop if we created it.
+
+    This must run whenever the iterator stops for any reason: an exception, a KeyboardInterrupt, or a simple
+    "break"/"return" in the consumer. The last case closes the generator with a GeneratorExit (a BaseException that
+    is neither an Exception nor a KeyboardInterrupt), and asyncio then logs one
+    "Task was destroyed but it is pending!" error per leftover task when they are garbage collected.
+    """
+    pending = [task for task in tasks if not task.done()]
+    tasks.clear()
+    if pending:
+        logger.debug(f"Canceling {len(pending)} async tasks.")
+        for task in pending:
+            task.cancel(msg="End of async iteration")
+        # A canceled task only becomes done once the loop runs it again, and it keeps its resources (and the ones
+        # held by the sub-tasks it awaits) alive until then. "is_running" covers the case where the consumer
+        # abandoned the iterator from inside the loop itself: the tasks cannot be drained here, so leave the loop
+        # to whoever runs it.
+        if not loop.is_running():
+            try:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Tasks canceled.")
+    # One event loop is created per async iteration: closing it keeps its resources (epoll fd, threads) from
+    # leaking for the lifetime of the dataset object.
+    if owned_loop and not loop.is_running() and not loop.is_closed():
+        loop.close()
+
+
 class MappedExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -1276,6 +1457,10 @@ class MappedExamplesIterable(_BaseExamplesIterable):
             max_num_running_async_map_functions_in_parallel or config.MAX_NUM_RUNNING_ASYNC_MAP_FUNCTIONS_IN_PARALLEL
         )
         self.is_batch_accumulate_arrow_table_function = is_batch_accumulate_arrow_table_function
+        # Set by IterableDataset.decode when it enables threaded decoding: since examples must be decoded exactly
+        # once, a later `.decode()` call reconfigures decoding from `decoding_dataset` (the dataset `.decode()` was
+        # called on) rather than stacking a second decoding step on top of this one.
+        self.decoding_pool: Optional[_LazyThreadPoolExecutor] = None
         # sanity checks
         if formatting and formatting.is_table:
             # batch_size should match for iter_arrow
@@ -1414,6 +1599,24 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                         del inputs[c]
                     if processed_inputs is key_example[1] and c in processed_inputs:
                         del processed_inputs[c]
+            # A batched function may change the number of rows. When it does, every retained input
+            # column must match the new length, otherwise merging them below would zip mismatched
+            # columns positionally and silently drop or misalign rows (see _batch_to_examples, which
+            # derives the row count from the first column). Dataset.map raises pyarrow.lib.ArrowInvalid
+            # in this case, so we validate here to fail loudly and consistently.
+            if self.batched and processed_inputs:
+                first_col = next(iter(processed_inputs))
+                expected_length = len(processed_inputs[first_col])
+                bad_cols = [
+                    col for col in inputs if col not in processed_inputs and len(inputs[col]) != expected_length
+                ]
+                if bad_cols:
+                    raise ValueError(
+                        f"Column lengths mismatch: columns {bad_cols} have length "
+                        f"{[len(inputs[col]) for col in bad_cols]} while {first_col} has length {expected_length}. "
+                        "Make sure the mapped function returns all columns at the same length, or drop the "
+                        "offending input columns with `remove_columns`."
+                    )
             transformed_inputs = {**inputs, **processed_inputs}
             # no need to do features decoding here
             return transformed_inputs
@@ -1432,13 +1635,17 @@ class MappedExamplesIterable(_BaseExamplesIterable):
 
         tasks: list[asyncio.Task] = []
         if inspect.iscoroutinefunction(self.function):
+            owned_loop = False
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = asyncio.new_event_loop()
-            self._owned_loops_and_tasks.append((loop, tasks))
+                owned_loop = True
+            owned_loop_and_tasks = (loop, tasks)
+            self._owned_loops_and_tasks.append(owned_loop_and_tasks)
         else:
             loop = None
+            owned_loop_and_tasks = None
 
         def iter_outputs():
             nonlocal tasks, loop
@@ -1447,22 +1654,20 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                 if self._state_dict:
                     previous_state = self.ex_iterable.state_dict()
                     self._state_dict["previous_state"] = previous_state
+                    # Replayed outputs are counted again below, including those skipped on resume.
+                    self._state_dict["num_examples_since_previous_state"] = 0
                     previous_state_task = None
                     previous_state_example_idx = self._state_dict["previous_state_example_idx"]
                 indices: Union[list[int], list[list[int]]] = []
                 for i, key_example in inputs_iterator:
                     indices.append(i)
                     tasks.append(loop.create_task(async_apply_function(key_example, i)))
-                    # keep the total active tasks under a certain number
+                    # keep the total active tasks under a certain number, waiting for the oldest task to complete.
+                    # Polling the whole task list with asyncio.wait can't be used for that: it returns as soon as any
+                    # task in the list is done, so as soon as one example is slower than the examples created after it
+                    # (e.g. a large remote file), every wait returns instantly and this spins at 100% CPU, taking the
+                    # GIL away from the worker threads that were doing the actual work.
                     if len(tasks) >= self.max_num_running_async_map_functions_in_parallel:
-                        done, pending = loop.run_until_complete(
-                            asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                        )
-                        while tasks and len(pending) >= self.max_num_running_async_map_functions_in_parallel:
-                            done, pending = loop.run_until_complete(
-                                asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                            )
-                    if len(tasks) >= 10 * self.max_num_running_async_map_functions_in_parallel:
                         loop.run_until_complete(tasks[0])
                     # yield finished tasks
                     while tasks and tasks[0].done():
@@ -1513,16 +1718,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                     num_examples_to_skip -= 1
                     continue
                 yield key, transformed_example
-        except (Exception, KeyboardInterrupt):
-            if loop:
-                logger.debug(f"Canceling {len(tasks)} async tasks.")
-                for task in tasks:
-                    task.cancel(msg="KeyboardInterrupt")
-                try:
-                    loop.run_until_complete(asyncio.gather(*tasks))
-                except (asyncio.CancelledError, ValueError):
-                    logger.debug("Tasks canceled.")
-            raise
+        finally:
+            # "finally" and not "except (Exception, KeyboardInterrupt)": the generator also ends on a GeneratorExit
+            # when the consumer stops early ("break", "return", garbage collection), which must not leave tasks
+            # pending forever.
+            if loop is not None:
+                _shutdown_async_map_tasks(loop, tasks, owned_loop=owned_loop)
+                for i, entry in enumerate(self._owned_loops_and_tasks):
+                    if entry is owned_loop_and_tasks:
+                        del self._owned_loops_and_tasks[i]
+                        break
 
     def _iter_arrow(self, max_chunksize: Optional[int] = None) -> Iterator[tuple[Key, pa.Table]]:
         formatter: TableFormatter = get_formatter(self.formatting.format_type) if self.formatting else ArrowFormatter()
@@ -1625,6 +1830,7 @@ class MappedExamplesIterable(_BaseExamplesIterable):
             formatting=self.formatting,
             features=self.features,
             max_num_running_async_map_functions_in_parallel=self.max_num_running_async_map_functions_in_parallel,
+            is_batch_accumulate_arrow_table_function=self.is_batch_accumulate_arrow_table_function,
         )
 
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "MappedExamplesIterable":
@@ -1642,6 +1848,7 @@ class MappedExamplesIterable(_BaseExamplesIterable):
             formatting=self.formatting,
             features=self.features,
             max_num_running_async_map_functions_in_parallel=self.max_num_running_async_map_functions_in_parallel,
+            is_batch_accumulate_arrow_table_function=self.is_batch_accumulate_arrow_table_function,
         )
 
     def reshard_data_sources(self) -> "MappedExamplesIterable":
@@ -1658,6 +1865,7 @@ class MappedExamplesIterable(_BaseExamplesIterable):
             formatting=self.formatting,
             features=self.features,
             max_num_running_async_map_functions_in_parallel=self.max_num_running_async_map_functions_in_parallel,
+            is_batch_accumulate_arrow_table_function=self.is_batch_accumulate_arrow_table_function,
         )
 
     @property
@@ -1670,12 +1878,19 @@ def _add_mask(
     mask: Union[bool, list, pa.Array, pa.ChunkedArray, pa.BooleanScalar],
     mask_column_name: str,
 ):
-    if isinstance(input, pa.Table):
-        if not isinstance(mask, (list, pa.Array, pa.ChunkedArray)):
-            mask = pa.array([mask], type=pa.bool_())
-        return input.append_column(mask_column_name, mask)
-    else:
+    # pandas and polars formatted batches are converted to arrow, like the outputs of `map`
+    if isinstance(input, pd.DataFrame) or (
+        config.POLARS_AVAILABLE and "polars" in sys.modules and isinstance(input, sys.modules["polars"].DataFrame)
+    ):
+        input = _table_output_to_arrow(input)
+    if not isinstance(input, pa.Table):
         return {mask_column_name: mask}
+    # the mask can be a single bool or any array-like of bools (list, numpy, pandas or polars series)
+    if isinstance(mask, (bool, np.bool_, pa.BooleanScalar)):
+        mask = pa.array([mask], type=pa.bool_())
+    elif not isinstance(mask, (pa.Array, pa.ChunkedArray)):
+        mask = pa.array(mask, type=pa.bool_())
+    return input.append_column(mask_column_name, mask)
 
 
 def add_mask(mask_function: Callable, input: Union[dict, pa.Table], *args, mask_column_name: str, **kwargs):
@@ -1779,6 +1994,69 @@ class FilteredExamplesIterable(MappedExamplesIterable):
         return self.ex_iterable.num_shards
 
 
+class InterleavedShardsExamplesIterable(_BaseExamplesIterable):
+    """Interleave input shards after assigning the source shards to nodes and workers."""
+
+    def __init__(self, ex_iterable: _BaseExamplesIterable, max_input_shards: int):
+        super().__init__()
+        self.ex_iterable = ex_iterable
+        self.max_input_shards = max_input_shards
+        self._interleaved = None
+
+    def _interleave_shards(self) -> _BaseExamplesIterable:
+        num_shards = min(self.ex_iterable.num_shards, self.max_input_shards)
+        if num_shards == 0:
+            return self.ex_iterable
+        return CyclingMultiSourcesExamplesIterable(
+            [self.ex_iterable.shard_data_sources(num_shards, index) for index in range(num_shards)],
+            stopping_strategy="all_exhausted_without_replacement",
+        )
+
+    def _init_state_dict(self) -> dict:
+        # Build from the final local source, including any epoch/worker RNG shifts.
+        # Keep this delegate for iteration so loading its state resumes the same readers.
+        self._interleaved = self._interleave_shards()
+        self._state_dict = self._interleaved._init_state_dict()
+        return self._state_dict
+
+    def __iter__(self):
+        ex_iterable = self._interleaved if self._state_dict is not None else self._interleave_shards()
+        yield from ex_iterable
+
+    def _iter_arrow(self):
+        ex_iterable = self._interleaved if self._state_dict is not None else self._interleave_shards()
+        yield from ex_iterable.iter_arrow()
+
+    @property
+    def iter_arrow(self):
+        return self._iter_arrow if self.ex_iterable.iter_arrow else None
+
+    @property
+    def is_typed(self):
+        return self.ex_iterable.is_typed
+
+    @property
+    def features(self):
+        return self.ex_iterable.features
+
+    @property
+    def num_shards(self) -> int:
+        return self.ex_iterable.num_shards
+
+    def shuffle_data_sources(self, generator: np.random.Generator) -> "InterleavedShardsExamplesIterable":
+        return InterleavedShardsExamplesIterable(
+            self.ex_iterable.shuffle_data_sources(generator), self.max_input_shards
+        )
+
+    def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "InterleavedShardsExamplesIterable":
+        return InterleavedShardsExamplesIterable(
+            self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous), self.max_input_shards
+        )
+
+    def reshard_data_sources(self) -> "InterleavedShardsExamplesIterable":
+        return InterleavedShardsExamplesIterable(self.ex_iterable.reshard_data_sources(), self.max_input_shards)
+
+
 class BufferShuffledExamplesIterable(_BaseExamplesIterable):
     def __init__(self, ex_iterable: _BaseExamplesIterable, buffer_size: int, generator: np.random.Generator):
         super().__init__()
@@ -1829,36 +2107,67 @@ class BufferShuffledExamplesIterable(_BaseExamplesIterable):
     def __iter__(self):
         buffer_size = self.buffer_size
         rng = deepcopy(self.generator)
-        indices_iterator = self._iter_random_indices(rng, buffer_size)
         # this is the shuffle buffer that we keep in memory
         mem_buffer = []
+        current_len = 0
         for x in self.ex_iterable:
-            if len(mem_buffer) == buffer_size:  # if the buffer is full, pick and example from it
-                i = next(indices_iterator)
+            mem_buffer.append(x)
+            current_len += 1
+
+            # Amortize shuffle cost by waiting until buffer is full.
+            # Once the buffer reaches `buffer_size`, we shuffle it, yield half, and keep half.
+            # This maintains a rolling randomized buffer while strictly bounding memory usage.
+            if current_len >= buffer_size:
+                indices = rng.permutation(current_len)
+                keep_rows = buffer_size // 2
+                rows_to_yield = current_len - keep_rows
+                for i in indices[:rows_to_yield]:
+                    yield mem_buffer[i]
+
+                mem_buffer = [mem_buffer[i] for i in indices[rows_to_yield:]]
+                current_len = keep_rows
+
+        if current_len > 0:
+            indices = rng.permutation(current_len)
+            for i in indices:
                 yield mem_buffer[i]
-                mem_buffer[i] = x  # replace the picked example by a new one
-            else:  # otherwise, keep filling the buffer
-                mem_buffer.append(x)
-        # when we run out of examples, we shuffle the remaining examples in the buffer and yield them
-        rng.shuffle(mem_buffer)
-        yield from mem_buffer
 
     def _iter_arrow(self):
-        buffer_size = self.buffer_size
+        from copy import deepcopy
+
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
         rng = deepcopy(self.generator)
-        indices_iterator = self._iter_random_indices(rng, buffer_size)
-        # this is the shuffle buffer that we keep in memory
-        mem_buffer = []
+        tables = []
+        current_len = 0
+        last_key = None
+
         for key, pa_table in self.ex_iterable.iter_arrow():
-            if len(mem_buffer) == buffer_size:  # if the buffer is full, pick and example from it
-                i = next(indices_iterator)
-                yield mem_buffer[i]
-                mem_buffer[i] = (key, pa_table)  # replace the picked example by a new one
-            else:  # otherwise, keep filling the buffer
-                mem_buffer.append((key, pa_table))
-        # when we run out of examples, we shuffle the remaining examples in the buffer and yield them
-        rng.shuffle(mem_buffer)
-        yield from mem_buffer
+            last_key = key
+            tables.append(pa_table)
+            current_len += len(pa_table)
+
+            # Amortize shuffle cost by waiting until buffer is full.
+            # Once the buffer reaches `buffer_size`, we shuffle it, yield half, and keep half.
+            # This maintains a rolling randomized buffer while strictly bounding memory usage.
+            if current_len >= self.buffer_size:
+                buffer_table = pa.concat_tables(tables)
+                indices = rng.permutation(current_len)
+                shuffled_table = pc.take(buffer_table, indices)
+
+                # Keep half of the buffer to mix with incoming data on the next iteration
+                keep_rows = self.buffer_size // 2
+                rows_to_yield = current_len - keep_rows
+                yield key, shuffled_table.slice(0, rows_to_yield)
+
+                tables = [shuffled_table.slice(rows_to_yield)]
+                current_len = keep_rows
+
+        if current_len > 0:
+            buffer_table = pa.concat_tables(tables)
+            indices = rng.permutation(current_len)
+            yield last_key, pc.take(buffer_table, indices)
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "BufferShuffledExamplesIterable":
         """Shuffle the wrapped examples iterable as well as the shuffling buffer."""
@@ -1884,6 +2193,10 @@ class BufferShuffledExamplesIterable(_BaseExamplesIterable):
     @property
     def num_shards(self) -> int:
         return self.ex_iterable.num_shards
+
+
+class DataSourcesShufflingDisallowed(Exception):
+    """skip() or take() freeze the order of data sources shards"""
 
 
 class SkipExamplesIterable(_BaseExamplesIterable):
@@ -1939,7 +2252,7 @@ class SkipExamplesIterable(_BaseExamplesIterable):
                 skipped += len(pa_table)
                 if self._state_dict:
                     self._state_dict["skipped"] = skipped
-            if skipped + 1 <= self.n:
+            elif skipped + 1 <= self.n:
                 offset = self.n - skipped
                 skipped = self.n
                 if self._state_dict:
@@ -1960,7 +2273,7 @@ class SkipExamplesIterable(_BaseExamplesIterable):
     def shuffle_data_sources(self, generator: np.random.Generator) -> "SkipExamplesIterable":
         """May not shuffle the wrapped examples iterable since it would skip examples from other shards instead."""
         if self.block_sources_order_when_shuffling:
-            return self
+            raise DataSourcesShufflingDisallowed()
         else:
             return SkipExamplesIterable(
                 self.ex_iterable.shuffle_data_sources(generator),
@@ -1972,14 +2285,22 @@ class SkipExamplesIterable(_BaseExamplesIterable):
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "SkipExamplesIterable":
         """Keep only the requested shard."""
         if self.split_when_sharding:
+            # With more shards than data sources (e.g. more DataLoader workers than files), only the first
+            # `num_sources` shards get data, so `n` is split among them for the total to stay `n`.
+            num_sources = min(num_shards, self.num_shards)
             return SkipExamplesIterable(
                 self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous),
-                n=self.split_number(self.n, num_shards)[index],
+                n=self.split_number(self.n, num_sources)[index] if index < num_sources else 0,
                 block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
                 split_when_sharding=self.split_when_sharding,
             )
         else:
-            return self
+            return SkipExamplesIterable(
+                self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous),
+                n=self.n,
+                block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
+                split_when_sharding=self.split_when_sharding,
+            )
 
     def reshard_data_sources(self) -> "SkipExamplesIterable":
         return SkipExamplesIterable(
@@ -2008,6 +2329,18 @@ class RepeatExamplesIterable(_BaseExamplesIterable):
         self.ex_iterable = ex_iterable
         self.num_times = num_times
 
+    @property
+    def iter_arrow(self):
+        return self._iter_arrow if self.ex_iterable.iter_arrow else None
+
+    @property
+    def is_typed(self):
+        return self.ex_iterable.is_typed
+
+    @property
+    def features(self):
+        return self.ex_iterable.features
+
     def _init_state_dict(self) -> dict:
         self._state_dict = {
             "repeat_index": 0,
@@ -2018,10 +2351,37 @@ class RepeatExamplesIterable(_BaseExamplesIterable):
 
     def __iter__(self):
         repeat_index = self._state_dict["repeat_index"] if self._state_dict else 0
+        first_iteration = True
         while True:
             if self.num_times is not None and repeat_index >= max(self.num_times, 0):
                 break
-            yield from self.ex_iterable
+            has_examples = False
+            for key_example in self.ex_iterable:
+                has_examples = True
+                yield key_example
+            # The first iteration may resume at the end of a non-empty input.
+            # Check a full repetition after resetting it before deciding to stop.
+            if self.num_times is None and not has_examples and not first_iteration:
+                break
+            first_iteration = False
+            repeat_index += 1
+            if self._state_dict:
+                self._state_dict["repeat_index"] = repeat_index
+                self._state_dict["examples_iterable"] = self.ex_iterable._init_state_dict()
+
+    def _iter_arrow(self):
+        repeat_index = self._state_dict["repeat_index"] if self._state_dict else 0
+        first_iteration = True
+        while True:
+            if self.num_times is not None and repeat_index >= max(self.num_times, 0):
+                break
+            has_examples = False
+            for key, pa_table in self.ex_iterable.iter_arrow():
+                has_examples = has_examples or len(pa_table) > 0
+                yield key, pa_table
+            if self.num_times is None and not has_examples and not first_iteration:
+                break
+            first_iteration = False
             repeat_index += 1
             if self._state_dict:
                 self._state_dict["repeat_index"] = repeat_index
@@ -2129,7 +2489,7 @@ class TakeExamplesIterable(_BaseExamplesIterable):
     def shuffle_data_sources(self, generator: np.random.Generator) -> "TakeExamplesIterable":
         """May not shuffle the wrapped examples iterable since it would take examples from other shards instead."""
         if self.block_sources_order_when_shuffling:
-            return self
+            raise DataSourcesShufflingDisallowed()
         else:
             return TakeExamplesIterable(
                 self.ex_iterable.shuffle_data_sources(generator),
@@ -2141,9 +2501,12 @@ class TakeExamplesIterable(_BaseExamplesIterable):
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "TakeExamplesIterable":
         """Keep only the requested shard."""
         if self.split_when_sharding:
+            # With more shards than data sources (e.g. more DataLoader workers than files), only the first
+            # `num_sources` shards get data, so `n` is split among them for the total to stay `n`.
+            num_sources = min(num_shards, self.num_shards)
             return TakeExamplesIterable(
                 self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous),
-                n=self.split_number(self.n, num_shards)[index],
+                n=self.split_number(self.n, num_sources)[index] if index < num_sources else 0,
                 block_sources_order_when_shuffling=self.block_sources_order_when_shuffling,
                 split_when_sharding=self.split_when_sharding,
             )
@@ -2271,9 +2634,9 @@ class FormattedExamplesIterable(_BaseExamplesIterable):
         if not self.features:
             yield from self.ex_iterable._iter_arrow()
             return
+        schema = self.features.arrow_schema
         for key, pa_table in self.ex_iterable._iter_arrow():
             columns = set(pa_table.column_names)
-            schema = self.features.arrow_schema
             # add missing columns
             for column_name in self.features:
                 if column_name not in columns:
@@ -2321,6 +2684,7 @@ class FormattedExamplesIterable(_BaseExamplesIterable):
 class DistributedConfig:
     rank: int
     world_size: int
+    strategy: Literal["auto", "shards", "examples"] = "auto"
 
 
 def _maybe_add_torch_iterable_dataset_parent_class(cls):
@@ -2392,7 +2756,7 @@ class IterableDataset(DatasetInfoMixin):
         info = info.copy() if info is not None else DatasetInfo()
         DatasetInfoMixin.__init__(self, info=info, split=split)
 
-        self._ex_iterable = copy.copy(ex_iterable)
+        self._ex_iterable = copy(ex_iterable)
         self._formatting = formatting
         self._distributed = distributed
         self._token_per_repo_id: dict[str, Union[str, bool, None]] = token_per_repo_id or {}
@@ -2485,7 +2849,7 @@ class IterableDataset(DatasetInfoMixin):
         >>> dataloader.load_state_dict(state_dict)  # uses ds.load_state_dict() under the hood
         ```
         """
-        return copy.deepcopy(self._state_dict)
+        return _fast_copy(self._state_dict)
 
     def load_state_dict(self, state_dict: dict) -> None:
         """Load the state_dict of the dataset.
@@ -2535,6 +2899,8 @@ class IterableDataset(DatasetInfoMixin):
         >>> dataloader.load_state_dict(state_dict)  # uses ds.load_state_dict() under the hood
         ```
         """
+        # resume in the epoch the state was saved in
+        self.set_epoch(state_dict["epoch"])
         self._starting_state_dict = state_dict
 
     def __repr__(self):
@@ -2561,8 +2927,15 @@ class IterableDataset(DatasetInfoMixin):
 
     @property
     def num_shards(self) -> int:
-        if self._distributed and self._ex_iterable.num_shards % self._distributed.world_size == 0:
-            return self._ex_iterable.num_shards // self._distributed.world_size
+        if self._distributed:
+            strategy = self._distributed.strategy
+            world_size = self._distributed.world_size
+            if strategy == "shards" or (strategy == "auto" and self._ex_iterable.num_shards % world_size == 0):
+                return len(
+                    self._ex_iterable.split_shard_indices_by_worker(
+                        num_shards=world_size, index=self._distributed.rank, contiguous=False
+                    )
+                )
         return self._ex_iterable.num_shards
 
     @property
@@ -2570,6 +2943,8 @@ class IterableDataset(DatasetInfoMixin):
         return self.num_shards
 
     def _iter_pytorch(self):
+        # _prepare_ex_iterable_for_iteration() consumes the loaded state, but the worker's shards need it too
+        starting_state_dict = self._starting_state_dict
         ex_iterable = self._prepare_ex_iterable_for_iteration()
         # Fix for fsspec when using multiprocess to avoid hanging in the ML training loop. (only required for fsspec >= 0.9.0)
         # See https://github.com/fsspec/gcsfs/issues/379
@@ -2605,8 +2980,10 @@ class IterableDataset(DatasetInfoMixin):
                 "examples_iterable": ex_iterable._init_state_dict(),
                 "epoch": self.epoch,
             }
-            if self._starting_state_dict and self.epoch == self._starting_state_dict["epoch"]:
-                ex_iterable.load_state_dict(self._starting_state_dict["examples_iterable"])
+            if starting_state_dict and self.epoch == starting_state_dict["epoch"]:
+                ex_iterable.load_state_dict(starting_state_dict["examples_iterable"])
+                # re-point at the live ex_iterable state so progress tracking
+                self._state_dict["examples_iterable"] = ex_iterable._state_dict
 
             if self._formatting and (ex_iterable.iter_arrow or self._formatting.is_table):
                 formatter = get_formatter(self._formatting.format_type, features=self.features)
@@ -2639,33 +3016,54 @@ class IterableDataset(DatasetInfoMixin):
     def _prepare_ex_iterable_for_iteration(
         self, batch_size: int = 1, drop_last_batch: bool = False
     ) -> _BaseExamplesIterable:
-        ex_iterable = self._ex_iterable
+        # Each iteration gets its own nodes, so it owns the state dicts it updates.
+        # shift_ex_examples_rngs() below copies the tree again, but only when epoch > 0:
+        # this copy is what protects epoch 0 (#8991), so keep it even though it is redundant there.
+        ex_iterable = _copy_ex_iterables_tree(self._ex_iterable)
 
         if self.epoch:
-            ex_iterable = ex_iterable.shuffle_data_sources(np.random.default_rng(self.epoch))
+            try:
+                ex_iterable = ex_iterable.shuffle_data_sources(np.random.default_rng(self.epoch))
+            except DataSourcesShufflingDisallowed:
+                pass  # skip() and take() keep the shard order fixed across epochs.
             ex_iterable = shift_ex_examples_rngs(ex_iterable, self.epoch)
 
         if self._distributed:
             rank = self._distributed.rank
             world_size = self._distributed.world_size
-            if ex_iterable.num_shards % world_size == 0:
+            strategy = self._distributed.strategy
+            if strategy == "shards" and ex_iterable.num_shards < world_size:
+                # The shard count can change after the split (shuffle, shard, map with
+                # reshuffling), so this is checked at iteration time as well as when the
+                # split was requested.
+                raise ValueError(
+                    f"Cannot iterate with strategy='shards': the dataset now has num_shards={ex_iterable.num_shards}, "
+                    f"which is lower than world_size={world_size}, so some nodes would not be assigned any shard."
+                )
+            if strategy == "shards" or (strategy == "auto" and ex_iterable.num_shards % world_size == 0):
                 if self._is_main_process():
                     num_shards_per_node = ex_iterable.num_shards // world_size
                     plural = "s" if num_shards_per_node > 1 else ""
                     logger.info(
                         f"Assigning {num_shards_per_node} shard{plural} (or data source{plural}) of the dataset to each node."
                     )
+                    if ex_iterable.num_shards % world_size != 0:
+                        logger.info(
+                            f"The number of shards ({ex_iterable.num_shards}) is not a factor of world_size={world_size}, "
+                            "so some nodes are assigned one more shard than the others."
+                        )
                 ex_iterable = ex_iterable.shard_data_sources(num_shards=world_size, index=rank, contiguous=False)
             else:
                 if self._is_main_process():
                     logger.info(
                         f"Assigning 1 out of {world_size} examples of the dataset to each node. The others are skipped during the iteration."
                     )
-                    logger.info(
-                        f"It is more optimized to distribute the dataset shards (or data sources) across nodes. "
-                        f"You can do that by using a dataset with number of shards that is a factor of world_size={world_size}. "
-                        f"The current dataset has {ex_iterable.num_shards} which is not a factor of {world_size}"
-                    )
+                    if strategy == "auto":
+                        logger.info(
+                            f"It is more optimized to distribute the dataset shards (or data sources) across nodes. "
+                            f"You can do that by using a dataset with number of shards that is a factor of world_size={world_size}. "
+                            f"The current dataset has {ex_iterable.num_shards} which is not a factor of {world_size}"
+                        )
                 ex_iterable = StepExamplesIterable(ex_iterable, step=world_size, offset=rank)
 
         if ex_iterable.iter_arrow:
@@ -2691,6 +3089,10 @@ class IterableDataset(DatasetInfoMixin):
         }
         if self._starting_state_dict and self.epoch == self._starting_state_dict["epoch"]:
             ex_iterable.load_state_dict(self._starting_state_dict["examples_iterable"])
+            # re-point at the live ex_iterable state so progress tracking
+            self._state_dict["examples_iterable"] = ex_iterable._state_dict
+            # resume once: the next pass over the dataset starts from the beginning again
+            self._starting_state_dict = None
         return ex_iterable
 
     def __iter__(self):
@@ -3330,7 +3732,7 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=FormattingConfig(format_type=type),
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -3465,7 +3867,7 @@ class IterableDataset(DatasetInfoMixin):
             # apply formatting before iter_arrow to keep map examples iterable happy
             ex_iterable = FormattedExamplesIterable(
                 ex_iterable,
-                formatting=copy.deepcopy(self._formatting),
+                formatting=deepcopy(self._formatting),
                 features=input_features,
                 token_per_repo_id=self._token_per_repo_id,
             )
@@ -3485,7 +3887,7 @@ class IterableDataset(DatasetInfoMixin):
                 # apply formatting after iter_arrow to avoid re-encoding the examples
                 ex_iterable = FormattedExamplesIterable(
                     ex_iterable,
-                    formatting=copy.deepcopy(self._formatting),
+                    formatting=deepcopy(self._formatting),
                     features=input_features,
                     token_per_repo_id=self._token_per_repo_id,
                     force_convert_to_python=True,
@@ -3512,7 +3914,7 @@ class IterableDataset(DatasetInfoMixin):
             info=info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -3574,11 +3976,29 @@ class IterableDataset(DatasetInfoMixin):
         # We need the examples to be decoded for certain feature types like Image or Audio,
         # format and type before filtering
         ex_iterable = self._ex_iterable
-        if self._info.features or self._formatting:
+        if self._formatting and self._formatting.is_table:
+            # same as in `map`: the arrow-formatted FilteredExamplesIterable expects arrow batches of the right size
+            ex_iterable = FormattedExamplesIterable(
+                ex_iterable,
+                formatting=deepcopy(self._formatting),
+                features=self._ex_iterable.features if self._ex_iterable.is_typed else self._info.features,
+                token_per_repo_id=self._token_per_repo_id,
+            )
+            ex_iterable = RebatchedArrowExamplesIterable(
+                ex_iterable, batch_size=batch_size if batched else 1, force_convert_to_arrow=True
+            )
+        elif self._info.features or self._formatting:
+            if ex_iterable.iter_arrow:
+                # Rebatch before formatting so the formatter reads at most one batch ahead
+                # instead of a whole arrow table. Without this, a non-batched filter consumes
+                # a table in full while emitting examples one at a time, so state_dict()
+                # records the shard position at the table end and resume skips every unemitted
+                # row of that table (mirrors `map`, see #8147).
+                ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size if batched else 1)
             ex_iterable = FormattedExamplesIterable(
                 ex_iterable,
                 formatting=self._formatting,
-                features=ex_iterable.features if ex_iterable.is_typed else self._info.features,
+                features=self._ex_iterable.features if self._ex_iterable.is_typed else self._info.features,
                 token_per_repo_id=self._token_per_repo_id,
             )
 
@@ -3597,12 +4017,16 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
     def shuffle(
-        self, seed=None, generator: Optional[np.random.Generator] = None, buffer_size: int = 1000
+        self,
+        seed=None,
+        generator: Optional[np.random.Generator] = None,
+        buffer_size: int = 1000,
+        max_buffer_input_shards: int = 10,
     ) -> "IterableDataset":
         """
         Randomly shuffles the elements of this dataset.
@@ -3616,9 +4040,14 @@ class IterableDataset(DatasetInfoMixin):
         selected, its space in the buffer is replaced by the next (i.e. 1,001-st) element,
         maintaining the 1000 element buffer.
 
-        If the dataset is made of several shards, it also does shuffle the order of the shards.
-        However if the order has been fixed by using [`~datasets.IterableDataset.skip`] or [`~datasets.IterableDataset.take`]
-        then the order of the shards is kept unchanged.
+        If the dataset is made of several shards, it fills the buffer using up to `max_buffer_input_shards` shards
+        at a time and also does shuffle the order of the shards. This greatly improves the quality of the shuffling.
+        The input shards are interleaved within each node and worker, preserving the number of shards available
+        for parallel data loading.
+
+        However if the order has been fixed by using [`~datasets.IterableDataset.skip`]
+        or [`~datasets.IterableDataset.take`] then the order of the shards is kept unchanged and only one shard at
+        a time is used to fill the buffer.
 
         Args:
             seed (`int`, *optional*, defaults to `None`):
@@ -3629,6 +4058,8 @@ class IterableDataset(DatasetInfoMixin):
                 If `generator=None` (default), uses `np.random.default_rng` (the default BitGenerator (PCG64) of NumPy).
             buffer_size (`int`, defaults to `1000`):
                 Size of the buffer.
+            max_buffer_input_shards (`int`, defaults to `10`):
+                Maximum number of shards to use to feed the buffer at a time.
 
         Example:
 
@@ -3636,41 +4067,59 @@ class IterableDataset(DatasetInfoMixin):
         >>> from datasets import load_dataset
         >>> ds = load_dataset("cornell-movie-review-data/rotten_tomatoes", split="train", streaming=True)
         >>> list(ds.take(3))
-        [{'label': 1,
-         'text': 'the rock is destined to be the 21st century\'s new " conan " and that he\'s going to make a splash even greater than arnold schwarzenegger , jean-claud van damme or steven segal .'},
-         {'label': 1,
-         'text': 'the gorgeously elaborate continuation of " the lord of the rings " trilogy is so huge that a column of words cannot adequately describe co-writer/director peter jackson\'s expanded vision of j . r . r . tolkien\'s middle-earth .'},
-         {'label': 1, 'text': 'effective but too-tepid biopic'}]
+        [{'text': 'the rock is destined to be the 21st century\'s new " conan " and that he\'s going to make a splash even greater than arnold schwarzenegger , jean-claud van damme or steven segal .',
+         'label': 1},
+         {'text': 'the gorgeously elaborate continuation of " the lord of the rings " trilogy is so huge that a column of words cannot adequately describe co-writer/director peter jackson\'s expanded vision of j . r . r . tolkien\'s middle-earth .',
+         'label': 1},
+         {'text': 'effective but too-tepid biopic', 'label': 1}]
         >>> shuffled_ds = ds.shuffle(seed=42)
         >>> list(shuffled_ds.take(3))
-        [{'label': 1,
-         'text': "a sports movie with action that's exciting on the field and a story you care about off it ."},
-         {'label': 1,
-         'text': 'at its best , the good girl is a refreshingly adult take on adultery . . .'},
-         {'label': 1,
-         'text': "sam jones became a very lucky filmmaker the day wilco got dropped from their record label , proving that one man's ruin may be another's fortune ."}]
+        [{'text': "a sports movie with action that's exciting on the field and a story you care about off it .",
+         'label': 1},
+         {'text': 'at its best , the good girl is a refreshingly adult take on adultery . . .',
+         'label': 1},
+         {'text': "sam jones became a very lucky filmmaker the day wilco got dropped from their record label , proving that one man's ruin may be another's fortune .",
+         'label': 1}]
+        >>> resharded_ds = ds.reshard()  # useful to shard Parquet datasets by row group instead of by file, improving shuffling quality on dataset with one or few files.
+        >>> shuffled_resharded_ds = resharded_ds.shuffle(seed=42)
+        >>> list(shuffled_resharded_ds.take(3))
+        [{'text': 'this mistaken-identity picture is so film-culture referential that the final product is a ghost .',
+         'label': 0},
+         {'text': 'woody allen used to ridicule movies like hollywood ending . now he makes them .',
+         'label': 0},
+         {'text': "not only is undercover brother as funny , if not more so , than both austin powers films , but it's also one of the smarter , savvier spoofs to come along in some time .",
+         'label': 1}]
         ```
         """
         if generator is None:
             generator = np.random.default_rng(seed)
         else:
             generator = deepcopy(generator)
+        ex_iterable = self._ex_iterable
+        try:
+            ex_iterable = ex_iterable.shuffle_data_sources(generator)
+        except DataSourcesShufflingDisallowed:
+            max_buffer_input_shards = 1
+        if ex_iterable.iter_arrow:
+            batch_size = max(1, buffer_size // max(1, max_buffer_input_shards))
+            ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size)
+        if max_buffer_input_shards > 1:
+            ex_iterable = InterleavedShardsExamplesIterable(ex_iterable, max_buffer_input_shards)
+        if buffer_size > 1:
+            ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
         return IterableDataset(
-            BufferShuffledExamplesIterable(
-                RebatchedArrowExamplesIterable(self._ex_iterable.shuffle_data_sources(generator), batch_size=1)
-                if self._ex_iterable.iter_arrow
-                else self._ex_iterable.shuffle_data_sources(generator),
-                buffer_size=buffer_size,
-                generator=generator,
-            ),
+            ex_iterable,
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
     def set_epoch(self, epoch: int):
+        if epoch != self.epoch:
+            # a state loaded with load_state_dict() only applies to its own epoch
+            self._starting_state_dict = None
         self._epoch += epoch - self._epoch  # update torch value in shared memory in-place
 
     def skip(self, n: int) -> "IterableDataset":
@@ -3711,13 +4160,15 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
     def repeat(self, num_times: Optional[int]) -> "IterableDataset":
         """
         Create a new [`IterableDataset`] that repeats the underlying dataset `num_times` times.
+
+        An empty input terminates even when `num_times` is `None`.
 
         N.B. The effect of calling shuffle after repeat depends significantly on buffer size.
         With buffer_size 1, duplicate data is never seen in the same iteration, even after shuffling:
@@ -3753,13 +4204,18 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
     def take(self, n: int) -> "IterableDataset":
         """
         Create a new [`IterableDataset`] with only the first `n` elements.
+
+        > [!WARNING]
+        > With a PyTorch `DataLoader` and `num_workers > 1`, the `n` elements are split evenly across the
+        > workers and each worker takes its share from its own shards. If the shards have very different
+        > lengths, a worker can run out of elements early and fewer than `n` elements are returned in total.
 
         Args:
             n (`int`):
@@ -3788,7 +4244,7 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -3844,7 +4300,7 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -3856,6 +4312,7 @@ class IterableDataset(DatasetInfoMixin):
         The resharding mechanism depends on the dataset file format:
 
         * Parquet: shard per row group instead of per file
+        * Vortex: shard per range of consecutive chunks (about 64MB of file data each) instead of per file
         * Other: not implemented yet (contributions are welcome !)
 
         Be sure to reshard/shard before using any randomizing operator (such as `shuffle`).
@@ -3884,7 +4341,7 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -3943,9 +4400,17 @@ class IterableDataset(DatasetInfoMixin):
         """
 
         original_features = self._info.features.copy() if self._info.features else None
-        ds_iterable = self.map(
-            partial(_rename_columns_fn, column_mapping=column_mapping), remove_columns=list(column_mapping)
-        )
+        if self._formatting and self._formatting.is_table:
+            # with a table format (arrow, pandas, polars...) the function gets tables instead of dicts
+            ds_iterable = (
+                self.with_format("arrow")
+                .map(partial(_rename_columns_fn, column_mapping=column_mapping), batched=True)
+                .with_format(self._formatting.format_type)
+            )
+        else:
+            ds_iterable = self.map(
+                partial(_rename_columns_fn, column_mapping=column_mapping), remove_columns=list(column_mapping)
+            )
         if original_features is not None:
             ds_iterable._info.features = Features(
                 {
@@ -4019,7 +4484,7 @@ class IterableDataset(DatasetInfoMixin):
             column_names = [column_names]
 
         if self._info:
-            info = copy.deepcopy(self._info)
+            info = deepcopy(self._info)
             if self._info.features is not None:
                 missing_columns = set(column_names) - set(self._info.features.keys())
                 if missing_columns:
@@ -4082,7 +4547,7 @@ class IterableDataset(DatasetInfoMixin):
             info=info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -4128,11 +4593,11 @@ class IterableDataset(DatasetInfoMixin):
             info=info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
-    def decode(self, enable: bool = True, num_threads: int = 0) -> "IterableDataset":
+    def decode(self, enable: bool = True, num_threads: Optional[int] = None) -> "IterableDataset":
         """
         Enable or disable the dataset features decoding for audio, image, video.
 
@@ -4142,8 +4607,13 @@ class IterableDataset(DatasetInfoMixin):
         * image -> PIL.Image
         * video -> torchcodec.decoders.VideoDecoder
 
-        You can enable multithreading using `num_threads`. This is especially useful to speed up remote
-        data streaming. However it can be slower than `num_threads=0` for local data on fast disks.
+        Multithreading can be enabled with `num_threads`: every media file is then read and decoded in a worker
+        thread, so that the network round trips of consecutive examples overlap. This is especially useful to speed
+        up remote data streaming, and [`load_dataset`] already enables it by default when streaming a remote dataset
+        that has decodable features (see `HF_DATASETS_DECODE_NUM_THREADS`). Datasets read from the local disk are
+        streamed with `num_threads=0`, since multithreading can be slower than decoding in the main thread for local
+        data on fast disks. Since examples are decoded in advance, every thread in flight can keep one example in
+        memory: lower `num_threads` to use less memory.
 
         Disabling decoding is useful if you want to iterate on the paths or bytes of the media files
         without actually decoding their content. To disable decoding you can use `.decode(False)`, which
@@ -4153,8 +4623,10 @@ class IterableDataset(DatasetInfoMixin):
         Args:
             enable (`bool`, defaults to `True`):
                 Enable or disable features decoding.
-            num_threads (`int`, defaults to `0`):
-                Enable multithreading for features decoding.
+            num_threads (`int`, *optional*, defaults to `None`):
+                Enable multithreading for features decoding. Note that [`load_dataset`] already uses a few threads
+                by default when streaming a dataset on HF with decodable features.
+                By default, `num_threads` is set to 32 if at least one feature require decoding, and 0 otherwise.
 
         Returns:
             `IterableDataset`: A copy of the dataset with casted features.
@@ -4190,9 +4662,9 @@ class IterableDataset(DatasetInfoMixin):
         >>> from datasets import load_dataset
         >>> from tqdm import tqdm
         >>> ds = load_dataset("sshh12/planet-textures", split="train", streaming=True)
-        >>> num_threads = min(32, (os.cpu_count() or 1) + 4)
-        >>> ds = ds.decode(num_threads=num_threads)
-        >>> for _ in tqdm(ds):  # 20 times faster !
+        >>> # already threaded by default with 32 threads, but more threads can help going even faster
+        >>> ds = ds.decode(num_threads=64)
+        >>> for _ in tqdm(ds):  # 2 times faster !
         ...     ...
         ```
         """
@@ -4201,28 +4673,36 @@ class IterableDataset(DatasetInfoMixin):
                 "Features decoding is only available for datasets with known features, but features are Unknown. "
                 "Please set the datasets features with `ds = ds.cast(features)`."
             )
+        if num_threads is None:
+            num_threads = 32 if require_decoding(self.features) else 0
+
         ds = self
+        # If decoding is already configured, start again from the dataset it was configured on: examples must be
+        # decoded exactly once, so `.decode()` replaces the previous decoding step instead of adding a new one.
+        if isinstance(ds._ex_iterable, MappedExamplesIterable) and ds._ex_iterable.decoding_pool is not None:
+            # The original dataset may still have active iterators using its decoding pool.
+            ds = IterableDataset(
+                ds._ex_iterable.ex_iterable,
+                info=ds.info,
+                split=ds.split,
+                formatting=ds._formatting,
+                distributed=ds._distributed,
+                token_per_repo_id=ds._token_per_repo_id,
+            )
 
-        def set_decoding(decode: bool, feature):
-            if hasattr(feature, "decode"):
-                feature.decode = decode
-
-        if enable and num_threads > 0:
-            disabled_decoding_features = self.features.copy()
-            enabled_decoding_features = self.features.copy()
-
-            _visit(disabled_decoding_features, partial(set_decoding, False))
-            _visit(enabled_decoding_features, partial(set_decoding, True))
+        if enable and num_threads:
+            disabled_decoding_features = _features_with_decoding(self.features, False)
+            enabled_decoding_features = _features_with_decoding(self.features, True)
             ds = ds.cast(disabled_decoding_features)
-            pool = multiprocessing.pool.ThreadPool(num_threads)
-            func = partial(_apply_async, pool, enabled_decoding_features.decode_example)
+            pool = _LazyThreadPoolExecutor(num_threads)
+            decode_example = partial(enabled_decoding_features.decode_example, token_per_repo_id=ds._token_per_repo_id)
+            func = partial(_apply_async, pool, decode_example)
             ds = ds.map(func, features=enabled_decoding_features)
             assert isinstance(ds._ex_iterable, MappedExamplesIterable)
+            ds._ex_iterable.decoding_pool = pool
             ds._ex_iterable.max_num_running_async_map_functions_in_parallel = 2 * num_threads
         else:
-            features = ds.features.copy()
-            _visit(features, partial(set_decoding, enable))
-            ds = ds.cast(features)
+            ds = ds.cast(_features_with_decoding(ds.features, enable))
         return ds
 
     def _step(self, step: int, offset: int) -> "IterableDataset":
@@ -4232,7 +4712,7 @@ class IterableDataset(DatasetInfoMixin):
             info=self._info.copy(),
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -4250,7 +4730,7 @@ class IterableDataset(DatasetInfoMixin):
             info=info,
             split=self._split,
             formatting=self._formatting,
-            distributed=copy.deepcopy(self._distributed),
+            distributed=deepcopy(self._distributed),
             token_per_repo_id=self._token_per_repo_id,
         )
 
@@ -4278,9 +4758,19 @@ class IterableDataset(DatasetInfoMixin):
                 Whether to drop the last incomplete batch.
 
         Example:
+
+        Fixed batch size:
+
         ```py
-        >>> ds = load_dataset("some_dataset", streaming=True)
+        >>> ds = load_dataset("some_dataset", streaming=True, split="train")
         >>> batched_ds = ds.batch(batch_size=32)
+        ```
+
+        Batches of successive samples with identical value for "my_column":
+
+        ```py
+        >>> ds = load_dataset("some_dataset", streaming=True, split="train")
+        >>> batched_ds = ds.batch(by_column="my_column")
         ```
         """
         if batch_size is None and by_column is None:
@@ -4297,7 +4787,7 @@ class IterableDataset(DatasetInfoMixin):
                     partial(_batch_accumulate_arrow_table_by_columns, columns=columns),
                     with_indices=True,
                     batched=True,
-                    batch_size=batch_size,
+                    batch_size=batch_size or config.DEFAULT_MAX_BATCH_SIZE,
                     drop_last_batch=drop_last_batch,
                     features=features,
                     is_batch_accumulate_arrow_table_function=True,
@@ -4305,7 +4795,10 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._formatting and self._formatting.is_table:
+        if self._formatting and (self._ex_iterable.iter_arrow is not None or self._formatting.is_table):
+            # Batch in arrow when the underlying iterable is arrow-backed (or the output format is a table).
+            # This avoids converting arrow tables to Python examples only to transpose them back, and matches
+            # both `IterableDataset.iter(batch_size=...)` and map-style `Dataset.batch()`.
             return (
                 self.with_format("arrow")
                 .map(
@@ -4338,8 +4831,10 @@ class IterableDataset(DatasetInfoMixin):
         ```
         """
         if batched:
-            for table in self.with_format("arrow").iter(batch_size=batch_size):
-                yield Dataset(table, fingerprint="unset").to_dict()
+            return (
+                Dataset(table, fingerprint="unset").to_dict()
+                for table in self.with_format("arrow").iter(batch_size=batch_size)
+            )
         else:
             table = pa.concat_tables(list(self.with_format("arrow").iter(batch_size=1000)))
             return Dataset(table, fingerprint="unset").to_dict()
@@ -4430,8 +4925,10 @@ class IterableDataset(DatasetInfoMixin):
         ```
         """
         if batched:
-            for table in self.with_format("arrow").iter(batch_size=batch_size):
-                yield Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
+            return (
+                Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
+                for table in self.with_format("arrow").iter(batch_size=batch_size)
+            )
         else:
             table = pa.concat_tables(list(self.with_format("arrow").iter(batch_size=1000)))
             return Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
@@ -4623,6 +5120,81 @@ class IterableDataset(DatasetInfoMixin):
             path_or_buf, storage_options=storage_options, **parquet_writer_kwargs
         )
 
+    def _write_parquet_shards(
+        self,
+        start: int,
+        end: int,
+        embed_external_files: bool,
+        num_shards: int,
+        num_source_shards: int,
+        first_source_shard: int,
+    ) -> Iterator[tuple[int, str]]:
+        """Write output shards `start` to `end` (excluded) as temporary Parquet files and yield `(index, path)`.
+
+        With at most one output shard per input shard, each output shard is a contiguous group of input shards.
+        With more output shards than input shards, each input shard is spread over its own group of consecutive
+        output shards by sending its examples to them in a round-robin fashion. This needs a single pass over the
+        data and keeps every input shard independent, so the work can still be split across processes.
+        `num_shards`, `num_source_shards` and `first_source_shard` place this dataset's input shards in the whole
+        dataset, so that the output shards an input shard is spread over do not depend on how the work is split.
+        The caller is responsible for deleting the yielded files.
+        """
+        from .arrow_writer import get_arrow_writer_batch_size_from_features
+
+        num_output_shards = end - start
+        num_input_shards = self.num_shards
+        if num_shards <= num_source_shards:
+            for i in range(num_output_shards):
+                shard = self.shard(num_shards=num_output_shards, index=i, contiguous=True)
+                if embed_external_files:
+                    shard = shard.with_format("arrow")
+                    shard = shard.map(
+                        partial(embed_table_storage, token_per_repo_id=self._token_per_repo_id),
+                        batched=True,
+                        batch_size=get_arrow_writer_batch_size_from_features(shard.features),
+                    )
+                with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tmp_file:
+                    try:
+                        shard.to_parquet(tmp_file)
+                    except (Exception, KeyboardInterrupt):
+                        tmp_file.close()
+                        Path(tmp_file.name).unlink()
+                        raise
+                yield start + i, tmp_file.name
+            return
+
+        schema = self.features.arrow_schema
+        batch_size = get_arrow_writer_batch_size_from_features(self.features) or config.DEFAULT_MAX_BATCH_SIZE
+        for input_index in range(num_input_shards):
+            first_output, end_output = _split_evenly(num_shards, num_source_shards, first_source_shard + input_index)
+            num_outputs = end_output - first_output
+            input_shard = self.shard(num_shards=num_input_shards, index=input_index, contiguous=True)
+            tmp_file_names = []
+            try:
+                writers = []
+                for _ in range(num_outputs):
+                    with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tmp_file:
+                        tmp_file_names.append(tmp_file.name)
+                    writers.append(pq.ParquetWriter(tmp_file_names[-1], schema=schema))
+                num_rows_seen = 0
+                for pa_table in input_shard.with_format("arrow").iter(batch_size=batch_size):
+                    if embed_external_files:
+                        pa_table = embed_table_storage(pa_table, token_per_repo_id=self._token_per_repo_id)
+                    for output_index, writer in enumerate(writers):
+                        # rows num_rows_seen + i such that (num_rows_seen + i) % num_outputs == output_index
+                        indices = range((output_index - num_rows_seen) % num_outputs, len(pa_table), num_outputs)
+                        if len(indices):
+                            writer.write_table(pa_table.take(pa.array(indices, type=pa.int64())))
+                    num_rows_seen += len(pa_table)
+                for writer in writers:
+                    writer.close()
+            except (Exception, KeyboardInterrupt):
+                for tmp_file_name in tmp_file_names:
+                    Path(tmp_file_name).unlink(missing_ok=True)
+                raise
+            for output_offset, tmp_file_name in enumerate(tmp_file_names):
+                yield first_output + output_offset, tmp_file_name
+
     def _push_parquet_shards_to_hub_single(
         self,
         job_id: int,
@@ -4635,6 +5207,7 @@ class IterableDataset(DatasetInfoMixin):
         # max_shard_size: Optional[Union[int, str]] = None,  # TODO(QL): add arg
         num_shards: int,
         embed_external_files: bool,
+        num_source_shards: int,
     ) -> Iterable[tuple[list[CommitOperationAdd], list[str], int, int]]:
         """Pushes the dataset shards as Parquet files to the hub.
 
@@ -4646,14 +5219,14 @@ class IterableDataset(DatasetInfoMixin):
             num_examples (`int`): number of examples of th euploaded shards
         """
 
-        div = num_shards // num_jobs
-        mod = num_shards % num_jobs
-        start = div * job_id + min(job_id, mod)
-        end = start + div + (1 if job_id < mod else 0)
-
-        index_shards = (
-            (start + i, self.shard(num_shards=end - start, index=i, contiguous=True)) for i in range(end - start)
-        )
+        if num_shards <= num_source_shards:
+            start, end = _split_evenly(num_shards, num_jobs, job_id)
+            first_source_shard = None
+        else:
+            # Each job gets the same input shards as `self.shard(num_shards=num_jobs, index=job_id, contiguous=True)`.
+            first_source_shard, end_source_shard = _split_evenly(num_source_shards, num_jobs, job_id)
+            start = _split_evenly(num_shards, num_source_shards, first_source_shard)[0]
+            end = _split_evenly(num_shards, num_source_shards, end_source_shard - 1)[1]
 
         api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
 
@@ -4662,22 +5235,12 @@ class IterableDataset(DatasetInfoMixin):
         additions: list[CommitOperationAdd] = []
         new_parquet_paths: list[str] = []
         features = self.features
-        for index, shard in index_shards:
-            if embed_external_files:
-                from .arrow_writer import get_arrow_writer_batch_size_from_features
-
-                shard = shard.with_format("arrow")
-                shard = shard.map(
-                    partial(embed_table_storage, token_per_repo_id=self._token_per_repo_id),
-                    batched=True,
-                    batch_size=get_arrow_writer_batch_size_from_features(shard.features),
-                )
+        for index, tmp_file_name in self._write_parquet_shards(
+            start, end, embed_external_files, num_shards, num_source_shards, first_source_shard
+        ):
             shard_path_in_repo = f"{data_dir}/{split}-{index:05d}-of-{num_shards:05d}.parquet"
-            tmp_file = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
             try:
-                shard.to_parquet(tmp_file)
-                tmp_file.close()
-                parquet_metadata = pq.read_metadata(tmp_file.name)
+                parquet_metadata = pq.read_metadata(tmp_file_name)
                 if features is None:
                     features = Features.from_arrow_schema(parquet_metadata.schema.to_arrow_schema())
                 num_examples += parquet_metadata.num_rows
@@ -4689,7 +5252,7 @@ class IterableDataset(DatasetInfoMixin):
                     isinstance(resolved_output_path, HfFileSystemResolvedRepositoryPath)
                     and not resolved_output_path.path_in_repo
                 ):
-                    shard_addition = CommitOperationAdd(path_in_repo=shard_path_in_repo, path_or_fileobj=tmp_file.name)
+                    shard_addition = CommitOperationAdd(path_in_repo=shard_path_in_repo, path_or_fileobj=tmp_file_name)
                     api.preupload_lfs_files(
                         repo_id=resolved_output_path.repo_id,
                         additions=[shard_addition],
@@ -4702,16 +5265,12 @@ class IterableDataset(DatasetInfoMixin):
                     if resolved_output_path.path:
                         shard_path_in_repo = resolved_output_path.path + "/" + shard_path_in_repo
                     api.batch_bucket_files(
-                        bucket_id=resolved_output_path.bucket_id, add=[(tmp_file.name, shard_path_in_repo)]
+                        bucket_id=resolved_output_path.bucket_id, add=[(tmp_file_name, shard_path_in_repo)]
                     )
                 else:
                     raise NotImplementedError(f"Bad HF path: {resolved_output_path}")
-            except (Exception, KeyboardInterrupt):
-                tmp_file.close()
-                Path(tmp_file.name).unlink()
-                raise
-            tmp_file.close()
-            Path(tmp_file.name).unlink()
+            finally:
+                Path(tmp_file_name).unlink()
             yield job_id, False, 1
 
         yield job_id, True, (additions, new_parquet_paths, features, dataset_nbytes, num_examples)
@@ -4739,6 +5298,11 @@ class IterableDataset(DatasetInfoMixin):
                 the uploaded dataset after uncompression
             uploaded_size (`int`): number of uploaded bytes to the repository or bucket
         """
+
+        # Features may be unknown (e.g. a dataset from a generator, or streamed CSV/JSON files
+        # without declared features): resolve them from the first examples, as done e.g. in
+        # `concatenate_datasets` and `interleave_datasets`.
+        self = self._resolve_features()
 
         # Find decodable columns, because if there are any, we need to:
         # embed the bytes from the files in the shards
@@ -4780,6 +5344,14 @@ class IterableDataset(DatasetInfoMixin):
             )
             num_proc = num_shards
             num_jobs = num_shards
+        if num_jobs > self.num_shards:
+            logger.warning(
+                f"Setting num_proc from {num_jobs} to {self.num_shards} for the {split} split as each process "
+                f"handles whole input shards and the dataset only contains {self.num_shards} shards."
+            )
+            num_proc = self.num_shards if self.num_shards > 1 else None
+            num_jobs = self.num_shards
+
         kwargs_iterable = [
             {
                 "self": self.shard(num_shards=num_jobs, index=job_id, contiguous=True),
@@ -4791,6 +5363,7 @@ class IterableDataset(DatasetInfoMixin):
                 "token": token,
                 "create_pr": create_pr,
                 "num_shards": num_shards,
+                "num_source_shards": self.num_shards,
                 "embed_external_files": embed_external_files,
             }
             for job_id in range(num_jobs)
@@ -4820,10 +5393,10 @@ class IterableDataset(DatasetInfoMixin):
                 if not done:
                     pbar.update(content)
                 else:
-                    job_additions, job_new_parquet_paths, job_features, job_uploaded_size, job_num_examples = content
+                    job_additions, job_new_parquet_paths, job_features, job_dataset_nbytes, job_num_examples = content
                     additions += job_additions
                     new_parquet_paths += job_new_parquet_paths
-                    uploaded_size += job_uploaded_size
+                    dataset_nbytes += job_dataset_nbytes
                     num_examples += job_num_examples
                     features = job_features
             if pool is not None:
@@ -4886,7 +5459,7 @@ class IterableDataset(DatasetInfoMixin):
                 organization's default is private. This value is ignored if the repo already exists.
             token (`str`, *optional*):
                 An optional authentication token for the Hugging Face Hub. If no token is passed, will default
-                to the token saved locally when logging in with `huggingface-cli login`. Will raise an error
+                to the token saved locally when logging in with `hf auth login`. Will raise an error
                 if no token is passed and the user is not logged-in.
             revision (`str`, *optional*):
                 Branch to push the uploaded files to. Defaults to the `"main"` branch.
@@ -4897,7 +5470,8 @@ class IterableDataset(DatasetInfoMixin):
                 by a unit (like `"5MB"`). If not provided, shard count defaults to this dataset's `.num_shards`.
             num_shards (`int`, *optional*):
                 Number of shards to write. If `max_shard_size` is provided and `num_shards` is not, then the number of shards is estimated
-                from `max_shard_size`.
+                from `max_shard_size`. Can be larger than this dataset's `.num_shards`: each input shard is then spread over
+                several output shards by writing its examples to them in a round-robin fashion.
             embed_external_files (`bool`, defaults to `True`):
                 Whether to embed file bytes in the shards.
                 In particular, this will do the following before the push for the fields of type:
@@ -4973,8 +5547,6 @@ class IterableDataset(DatasetInfoMixin):
 
         api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
         if repo_id.startswith("buckets/"):
-            if BucketNotFoundError is None:
-                raise ImportError("Pushing datasets to buckets requires huggingface_hub>=1.6.0")
             _, _namespace, _bucket_name, *_path_segments = repo_id.split("/")
             try:
                 bucket_id = api.bucket_info(_namespace + "/" + _bucket_name).id
@@ -5065,6 +5637,11 @@ def _concatenate_iterable_datasets(
         _check_if_features_can_be_aligned([dset.features for dset in dsets])
     else:
         _check_column_names([col_name for dset in dsets for col_name in dset.features])
+    for i, dset in enumerate(dsets):
+        if dsets[0]._distributed != dset._distributed:
+            raise ValueError(
+                f"Datasets should be identically split_by_node before concatenating, but got {dsets[0]._distributed}!={dset._distributed} at index 0 and {i}"
+            )
 
     # Check format is consistent; if so, will set format for concatenated dataset
     if all(dset._formatting is None for dset in dsets):
@@ -5091,7 +5668,7 @@ def _concatenate_iterable_datasets(
         {k: v for features in _align_features([dset.features for dset in dsets]) for k, v in features.items()}
     )
 
-    ex_iterables = [copy.deepcopy(d._ex_iterable) for d in dsets]
+    ex_iterables = [deepcopy(d._ex_iterable) for d in dsets]
     if axis == 0:
         ex_iterable = VerticallyConcatenatedMultiSourcesExamplesIterable(ex_iterables)
     else:
@@ -5119,6 +5696,7 @@ def _concatenate_iterable_datasets(
         split=split,
         token_per_repo_id=token_per_repo_id,
         formatting=formatting,
+        distributed=dsets[0]._distributed,
     )
 
 
@@ -5172,7 +5750,7 @@ def _interleave_iterable_datasets(
         {k: v for features in _align_features([dset.features for dset in datasets]) for k, v in features.items()}
     )
 
-    ex_iterables = [copy.deepcopy(d._ex_iterable) for d in datasets]
+    ex_iterables = [deepcopy(d._ex_iterable) for d in datasets]
     if all(ex_iterable.iter_arrow for ex_iterable in ex_iterables):
         ex_iterables = [RebatchedArrowExamplesIterable(ex_iterable, batch_size=1) for ex_iterable in ex_iterables]
     # Use cycling or random cycling of sources
@@ -5207,13 +5785,21 @@ def _interleave_iterable_datasets(
     )
 
 
-def _split_by_node_iterable_dataset(dataset: IterableDataset, rank: int, world_size: int) -> IterableDataset:
+def _split_by_node_iterable_dataset(
+    dataset: IterableDataset,
+    rank: int,
+    world_size: int,
+    strategy: Literal["auto", "shards", "examples"] = "auto",
+) -> IterableDataset:
     """
     Split an iterable dataset for the node at rank `rank` in a pool of nodes of size `world_size`.
 
-    If the dataset has a number of shards that is a factor of `world_size` (i.e. if `dataset.num_shards % world_size == 0`),
-    then the shards are evenly assigned across the nodes, which is the most optimized.
-    Otherwise, each node keeps 1 example out of `world_size`, skipping the other examples.
+    The splitting `strategy` can be `"auto"`, `"shards"`, or `"examples"`:
+
+    * `"shards"`: shards are evenly assigned across the nodes
+    * `"examples"`: each node keeps 1 example out of `world_size`, skipping the other examples
+    * `"auto"` (default): uses `"shards"` if the dataset has a number of shards that is a factor of `world_size`
+    (i.e. if `dataset.num_shards % world_size == 0`), which is the most optimized. Otherwise uses `"examples"`.
 
     Args:
         dataset ([`IterableDataset`]):
@@ -5222,14 +5808,28 @@ def _split_by_node_iterable_dataset(dataset: IterableDataset, rank: int, world_s
             Rank of the current node.
         world_size (`int`):
             Total number of nodes.
+        strategy (`str`, defaults to `"auto"`):
+            How to split the iterable dataset. Must be one of `"auto"`, `"shards"`, or `"examples"`.
 
     Returns:
         [`IterableDataset`]: The iterable dataset to be used on the node at rank `rank`.
     """
     if dataset._distributed:
+        if strategy not in ("auto", dataset._distributed.strategy):
+            raise ValueError(
+                "Cannot change the strategy when splitting an already distributed iterable dataset. "
+                f"The existing strategy is {dataset._distributed.strategy!r} and the new strategy is {strategy!r}."
+            )
+        strategy = dataset._distributed.strategy
         rank = world_size * dataset._distributed.rank + rank
         world_size = world_size * dataset._distributed.world_size
-    distributed = DistributedConfig(rank=rank, world_size=world_size)
+    if strategy == "shards" and dataset._ex_iterable.num_shards < world_size:
+        raise ValueError(
+            f"Cannot split an iterable dataset with num_shards={dataset._ex_iterable.num_shards} "
+            f"across world_size={world_size} nodes with strategy='shards' "
+            "because some nodes would not be assigned any shard."
+        )
+    distributed = DistributedConfig(rank=rank, world_size=world_size, strategy=strategy)
     return IterableDataset(
         ex_iterable=dataset._ex_iterable,
         info=dataset._info.copy(),
@@ -5240,13 +5840,66 @@ def _split_by_node_iterable_dataset(dataset: IterableDataset, rank: int, world_s
     )
 
 
-async def _apply_async(pool, func, x):
-    future = pool.apply_async(func, (x,))
-    while True:
-        if future.ready():
-            return future.get()
-        else:
-            await asyncio.sleep(0)
+def _features_with_decoding(features: Features, decode: bool) -> Features:
+    """Return a copy of `features` where media features (Image/Audio/Video/Mesh/...) are set to decode or not."""
+
+    def _set_decode_flag(feature):
+        if hasattr(feature, "decode"):
+            feature.decode = decode
+
+    features = features.copy()
+    _visit(features, _set_decode_flag)
+    # Features caches which columns require decoding: re-assign every column to refresh it after the flags change
+    for column_name, feature in list(features.items()):
+        features[column_name] = feature
+    return features
+
+
+class _LazyThreadPoolExecutor:
+    """A `concurrent.futures.ThreadPoolExecutor` that is created on first use instead of upfront.
+
+    Threaded decoding holds one of these in the dataset, and datasets get pickled all the time (to send them to
+    `to_torch(num_workers=...)` worker processes for example). Creating the pool when examples are actually read
+    keeps the dataset picklable: every process that iterates it creates its own pool.
+    """
+
+    def __init__(self, max_workers: int):
+        self.max_workers = max_workers
+        self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._lock = threading.Lock()
+
+    def submit(self, fn, *args, **kwargs):
+        with self._lock:
+            if self._pool is None:
+                self._pool = concurrent.futures.ThreadPoolExecutor(
+                    self.max_workers, thread_name_prefix="datasets_decode"
+                )
+        return self._pool.submit(fn, *args, **kwargs)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False):
+        with self._lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def __getstate__(self):
+        return {"max_workers": self.max_workers}
+
+    def __setstate__(self, state):
+        self.max_workers = state["max_workers"]
+        self._pool = None
+        self._lock = threading.Lock()
+
+
+async def _apply_async(pool: "_LazyThreadPoolExecutor", func, x):
+    """Run `func(x)` in a worker thread and await its result without blocking the event loop.
+
+    The worker future is wrapped rather than polled in a `while not future.ready(): await asyncio.sleep(0)` loop:
+    spinning wakes up the event loop thousands of times per second, which burns CPU and starves the worker threads
+    that do the actual work (mostly network reads), making threaded decoding slower than plain sequential decoding.
+    """
+
+    return await asyncio.wrap_future(pool.submit(func, x))
 
 
 def _batch_fn(unbatched):

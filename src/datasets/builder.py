@@ -57,7 +57,12 @@ from .filesystems import (
 )
 from .fingerprint import Hasher
 from .info import DatasetInfo
-from .iterable_dataset import ArrowExamplesIterable, ExamplesIterable, IterableDataset
+from .iterable_dataset import (
+    ArrowExamplesIterable,
+    ExamplesIterable,
+    IterableDataset,
+    _concatenate_iterable_datasets,
+)
 from .naming import INVALID_WINDOWS_CHARACTERS_IN_PATH, camelcase_to_snakecase
 from .splits import Split, SplitDict, SplitGenerator, SplitInfo
 from .streaming import extend_dataset_builder_for_streaming
@@ -297,6 +302,9 @@ class DatasetBuilder:
     # None means that the ArrowWriter will use its default value
     DEFAULT_WRITER_BATCH_SIZE = None
 
+    # Useful to make sure PyArrow threads in c++ have time to shut down before gargabe collection
+    SLEEP_ON_THREADS_SHUTDOWNS = False
+
     def __init__(
         self,
         cache_dir: Optional[str] = None,
@@ -346,6 +354,17 @@ class DatasetBuilder:
             config_id=config_id,
             **config_kwargs,
         )
+
+        # Ensure files are in the repo
+        if repo_id is not None and self.config.data_files is not None:
+            for split in self.config.data_files:
+                for data_file in self.config.data_files[split]:
+                    if not posixpath.relpath(data_file, start="hf://").startswith(f"datasets/{repo_id}@"):
+                        raise ValueError(
+                            f"Data files don't belong to {repo_id}. "
+                            "Make sure the dataset `data_files` (e.g. in the config README.md) are valid. "
+                            "They should be relative paths to the dataset repository root."
+                        )
 
         # prepare info: DatasetInfo are a standardized dataclass across all datasets
         # Prefill datasetinfo
@@ -1111,8 +1130,37 @@ class DatasetBuilder:
         # By default, return all splits
         if split is None:
             splits_generator = splits_generators
-        elif split in splits_generators:
-            splits_generator = splits_generators[split]
+        elif str(split) in splits_generators:
+            splits_generator = splits_generators[str(split)]
+        elif hasattr(split, "get_read_instruction"):
+            split_dict = SplitDict({name: sg.split_info for name, sg in splits_generators.items()})
+            split_instruction = split.get_read_instruction(split_dict)
+            split_infos = split_instruction.get_list_sliced_split_info()
+            if any(split_info.slice_value is not None for split_info in split_infos):
+                raise ValueError(f"Bad split: {split}. Available splits: {list(splits_generators)}")
+            return _concatenate_iterable_datasets(
+                [
+                    self._as_streaming_dataset_single(splits_generators[split_info.split_info.name])
+                    for split_info in split_infos
+                ],
+                info=self.info,
+                split=split,
+            )
+        elif str(split) == str(Split.ALL):
+            return _concatenate_iterable_datasets(
+                [self._as_streaming_dataset_single(sg) for sg in splits_generators.values()],
+                info=self.info,
+                split=split,
+            )
+        elif "+" in str(split) and "[" not in str(split) and "]" not in str(split):
+            split_names = [split_name.strip() for split_name in str(split).split("+")]
+            if not all(split_name in splits_generators for split_name in split_names):
+                raise ValueError(f"Bad split: {split}. Available splits: {list(splits_generators)}")
+            return _concatenate_iterable_datasets(
+                [self._as_streaming_dataset_single(splits_generators[split_name]) for split_name in split_names],
+                info=self.info,
+                split=split,
+            )
         else:
             raise ValueError(f"Bad split: {split}. Available splits: {list(splits_generators)}")
 
@@ -1127,15 +1175,23 @@ class DatasetBuilder:
         return datasets
 
     def _as_streaming_dataset_single(
-        self,
-        splits_generator,
+        self, splits_generator, decode_num_threads: Optional[int] = None
     ) -> IterableDataset:
         ex_iterable = self._get_examples_iterable_for_split(splits_generator)
         # add auth to be able to access and decode audio/image files from private repositories.
         token_per_repo_id = {self.repo_id: self.token} if self.repo_id else {}
-        return IterableDataset(
+        ds = IterableDataset(
             ex_iterable, info=self.info, split=splits_generator.name, token_per_repo_id=token_per_repo_id
         )
+        # Read and decode media examples (Image/Audio/Video/Mesh/...) in worker threads by default: opening and
+        # reading a remote file costs network round trips rather than CPU time, so streaming remote media data is
+        # latency bound without any overlap. Datasets without decodable features (text, tabular, parquet, ...) and
+        # datasets read from the local disk are returned unchanged.
+        if decode_num_threads is None and hasattr(self.config, "decode_num_threads"):
+            decode_num_threads = self.config.decode_num_threads
+        if self.base_path and self.base_path.startswith("hf://") and decode_num_threads:
+            ds = ds.decode(num_threads=decode_num_threads)
+        return ds
 
     @abc.abstractmethod
     def _split_generators(self, dl_manager: Union[DownloadManager, StreamingDownloadManager]):
@@ -1805,10 +1861,9 @@ class ArrowBasedBuilder(DatasetBuilder):
                             gen_kwargs=gen_kwargs,
                             token=self.token,
                         )
-                    if len(original_shard_lengths) == original_shard_id:
-                        original_shard_lengths.append(len(table))
-                    else:
-                        original_shard_lengths[original_shard_id] += len(table)
+                    if len(original_shard_lengths) <= original_shard_id:
+                        original_shard_lengths.extend([0] * (1 + original_shard_id - len(original_shard_lengths)))
+                    original_shard_lengths[original_shard_id] += len(table)
                     num_examples_progress_update += len(table)
                     if time.time() > _time + config.PBAR_REFRESH_TIME_INTERVAL:
                         _time = time.time()
@@ -1850,6 +1905,7 @@ class ArrowBasedBuilder(DatasetBuilder):
             self._generate_tables,
             kwargs=split_generator.gen_kwargs,
             generate_more_kwargs_fn=getattr(self, "_generate_more_gen_kwargs", None),
+            sleep_on_threads_shutdown=self.SLEEP_ON_THREADS_SHUTDOWNS,
         )
 
 

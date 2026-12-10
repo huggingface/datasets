@@ -21,14 +21,15 @@ from huggingface_hub import (
     CommitOperationDelete,
     HfApi,
     HfFileSystem,
-    HfFileSystemResolvedPath,
 )
-from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, RepositoryNotFoundError
-from packaging import version
+from huggingface_hub.errors import BucketNotFoundError
+from huggingface_hub.hf_file_system import HfFileSystemResolvedBucketPath, HfFileSystemResolvedRepositoryPath
+from huggingface_hub.utils import HfHubHTTPError, RepositoryNotFoundError
 
 from . import __version__, config
 from .arrow_dataset import (
     Dataset,
+    _append_to_repo,
     _get_updated_dataset_card,
 )
 from .features import Features
@@ -40,16 +41,6 @@ from .table import Table
 from .utils import logging
 from .utils.doc_utils import is_documented_by
 from .utils.typing import PathLike
-
-
-if config.HF_HUB_VERSION >= version.parse("1.6.0"):
-    from huggingface_hub.errors import BucketNotFoundError
-    from huggingface_hub.hf_file_system import HfFileSystemResolvedBucketPath, HfFileSystemResolvedRepositoryPath
-
-else:
-    BucketNotFoundError = None
-    HfFileSystemResolvedBucketPath = None
-    HfFileSystemResolvedRepositoryPath = HfFileSystemResolvedPath
 
 
 logger = logging.get_logger(__name__)
@@ -505,6 +496,29 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
         """
         self._check_values_type()
         return DatasetDict({k: dataset.select_columns(column_names=column_names) for k, dataset in self.items()})
+
+    def with_column_metadata(self, column_metadata: dict[str, dict[str, str]]) -> "DatasetDict":
+        """
+        Return a dataset dict with the given metadata for some columns of every split.
+        See [`~datasets.Dataset.with_column_metadata`] for more details.
+
+        Args:
+            column_metadata (`dict[str, dict[str, str]]`):
+                Mapping from column name to its new metadata, a dict of strings like the metadata of Arrow fields.
+                It replaces the current metadata of these columns, and an empty dict removes it.
+
+        Example:
+
+        ```py
+        >>> from datasets import load_dataset
+        >>> ds = load_dataset("cornell-movie-review-data/rotten_tomatoes")
+        >>> ds = ds.with_column_metadata({"text": {"language": "en"}})
+        >>> ds["train"].info.column_metadata
+        {'text': {'language': 'en'}}
+        ```
+        """
+        self._check_values_type()
+        return DatasetDict({k: dataset.with_column_metadata(column_metadata) for k, dataset in self.items()})
 
     def class_encode_column(self, column: str, include_nulls: bool = False) -> "DatasetDict":
         """Casts the given column as [`~datasets.features.ClassLabel`] and updates the tables.
@@ -1646,6 +1660,7 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
         num_shards: Optional[dict[str, int]] = None,
         embed_external_files: bool = True,
         num_proc: Optional[int] = None,
+        append: bool = False,
     ) -> Optional[CommitInfo]:
         """Pushes the [`DatasetDict`] to the hub as a Parquet dataset.
         The [`DatasetDict`] is pushed using HTTP requests and does not need to have neither git or git-lfs installed.
@@ -1685,7 +1700,7 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
                 organization's default is private. This value is ignored if the repo already exists.
             token (`str`, *optional*):
                 An optional authentication token for the Hugging Face Hub. If no token is passed, will default
-                to the token saved locally when logging in with `huggingface-cli login`. Will raise an error
+                to the token saved locally when logging in with `hf auth login`. Will raise an error
                 if no token is passed and the user is not logged-in.
             revision (`str`, *optional*):
                 Branch to push the uploaded files to. Defaults to the `"main"` branch.
@@ -1715,6 +1730,15 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
                 Multiprocessing is disabled by default.
 
                 <Added version="4.0.0"/>
+
+            append (`bool`, defaults to `False`):
+                Append rows to existing splits, preserving their features and rows. Only the last Parquet
+                shard in the card's mapping order, across all listed directories, is downloaded and
+                extended. If it would exceed `max_shard_size`, it is kept and
+                the new rows are written to new shards. With `num_shards`, specify the total number
+                of shards in the split after appending; it cannot be smaller than the existing count.
+                New or renumbered shards use `data_dir`. Other splits and configurations are preserved.
+                Supported for dataset repositories only.
 
         Return:
             huggingface_hub.CommitInfo
@@ -1763,9 +1787,9 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
             data_dir = config_name if config_name != "default" else "data"  # for backward compatibility
 
         api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
+        if append and repo_id.startswith("buckets/"):
+            raise ValueError("append=True is only supported for dataset repositories, not buckets.")
         if repo_id.startswith("buckets/"):
-            if BucketNotFoundError is None:
-                raise ImportError("Pushing datasets to buckets requires huggingface_hub>=1.6.0")
             _, _namespace, _bucket_name, *_path_segments = repo_id.split("/")
             try:
                 bucket_id = api.bucket_info(_namespace + "/" + _bucket_name).id
@@ -1816,6 +1840,7 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                append=append,
             )
 
 
@@ -2088,6 +2113,7 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
         seed=None,
         generator: Optional[np.random.Generator] = None,
         buffer_size: int = 1000,
+        max_buffer_input_shards: int = 10,
     ) -> "IterableDatasetDict":
         """
         Randomly shuffles the elements of this dataset.
@@ -2115,6 +2141,8 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
                 If `generator=None` (default), uses `np.random.default_rng` (the default BitGenerator (PCG64) of NumPy).
             buffer_size (`int`, defaults to `1000`):
                 Size of the buffer.
+            max_buffer_input_shards (`int`, defaults to `10`):
+                Maximum number of shards to use to feed the buffer at a time.
 
         Example:
 
@@ -2139,7 +2167,12 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
         """
         return IterableDatasetDict(
             {
-                k: dataset.shuffle(seed=seed, generator=generator, buffer_size=buffer_size)
+                k: dataset.shuffle(
+                    seed=seed,
+                    generator=generator,
+                    buffer_size=buffer_size,
+                    max_buffer_input_shards=max_buffer_input_shards,
+                )
                 for k, dataset in self.items()
             }
         )
@@ -2383,7 +2416,7 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
                 organization's default is private. This value is ignored if the repo already exists.
             token (`str`, *optional*):
                 An optional authentication token for the Hugging Face Hub. If no token is passed, will default
-                to the token saved locally when logging in with `huggingface-cli login`. Will raise an error
+                to the token saved locally when logging in with `hf auth login`. Will raise an error
                 if no token is passed and the user is not logged-in.
             revision (`str`, *optional*):
                 Branch to push the uploaded files to. Defaults to the `"main"` branch.
@@ -2463,8 +2496,6 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
 
         api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
         if repo_id.startswith("buckets/"):
-            if BucketNotFoundError is None:
-                raise ImportError("Pushing datasets to buckets requires huggingface_hub>=1.6.0")
             _, _namespace, _bucket_name, *_path_segments = repo_id.split("/")
             try:
                 bucket_id = api.bucket_info(_namespace + "/" + _bucket_name).id
@@ -2533,7 +2564,25 @@ def _push_to_repo(
     num_shards: Optional[dict[str, Optional[int]]] = None,
     embed_external_files: bool = True,
     num_proc: Optional[int] = None,
+    append: bool = False,
 ) -> CommitInfo:
+    if append:
+        return _append_to_repo(
+            dset_dict,
+            repo_id=repo_id,
+            config_name=config_name,
+            set_default=set_default,
+            data_dir=data_dir,
+            commit_message=commit_message,
+            commit_description=commit_description,
+            token=token,
+            revision=revision,
+            create_pr=create_pr,
+            max_shard_size=max_shard_size,
+            num_shards=num_shards,
+            embed_external_files=embed_external_files,
+            num_proc=num_proc,
+        )
     api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
     resolved_output_path = HfFileSystemResolvedRepositoryPath(
         repo_id=repo_id, repo_type="dataset", revision=revision or "main", path_in_repo=""
@@ -2626,10 +2675,7 @@ def _push_to_repo(
         dirfs = DirFileSystem(fs=hffs, path=hf_path)
 
         # Check the files to delete
-        try:
-            files_to_delete = list(dirfs.glob(f"{data_dir}/*"))
-        except EntryNotFoundError:  # needed for huggingface_hub<=1.7.1
-            files_to_delete = []
+        files_to_delete = list(dirfs.glob(f"{data_dir}/*"))
 
         # Don't delete the new files
         deletions = [
@@ -2718,10 +2764,7 @@ def _push_to_bucket(
     uploaded_sizes: list[int] = []
 
     # Check the files to delete before uploading
-    try:
-        files_to_delete = list(dirfs.glob(f"{data_dir}/*"))
-    except EntryNotFoundError:  # needed for huggingface_hub<=1.7.1
-        files_to_delete = []
+    files_to_delete = list(dirfs.glob(f"{data_dir}/*"))
 
     for split in dset_dict:
         # Upload the Parquet files

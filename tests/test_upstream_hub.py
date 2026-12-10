@@ -40,7 +40,6 @@ from datasets.utils.hub import hf_dataset_url
 from .fixtures.hub import CI_HUB_ENDPOINT, CI_HUB_USER, CI_HUB_USER_TOKEN
 from .utils import (
     for_all_test_methods,
-    require_buckets_support_in_huggingface_hub,
     require_pil,
     require_torchcodec,
     xfail_if_500_502_http_error,
@@ -55,6 +54,28 @@ pytestmark = pytest.mark.integration
 class TestPushToHub:
     _api = HfApi(endpoint=CI_HUB_ENDPOINT)
     _token = CI_HUB_USER_TOKEN
+
+    def test_push_to_hub_append(self, temporary_repo):
+        with temporary_repo() as repo_id:
+            DatasetDict(
+                train=Dataset.from_dict({"x": [1, 2]}),
+                test=Dataset.from_dict({"x": [0]}),
+            ).push_to_hub(repo_id, token=self._token)
+            Dataset.from_dict({"x": [3]}).push_to_hub(repo_id, append=True, token=self._token)
+            DatasetDict(train=Dataset.from_dict({"x": [4]})).push_to_hub(
+                repo_id, append=True, num_shards={"train": 2}, token=self._token
+            )
+            result = load_dataset(repo_id, token=self._token, download_mode="force_redownload")
+            assert result["train"]["x"] == [1, 2, 3, 4]
+            assert result["test"]["x"] == [0]
+            assert result["train"].info.splits["train"].num_examples == 4
+            assert sorted(self._api.list_repo_files(repo_id, repo_type="dataset", token=self._token)) == [
+                ".gitattributes",
+                "README.md",
+                "data/test-00000-of-00001.parquet",
+                "data/train-00000-of-00002.parquet",
+                "data/train-00001-of-00002.parquet",
+            ]
 
     def test_push_dataset_dict_to_hub_no_token(self, temporary_repo, set_ci_hub_access_token):
         ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]})
@@ -363,7 +384,6 @@ class TestPushToHub:
             assert list(local_ds["train"].features.keys()) == list(hub_ds["train"].features.keys())
             assert local_ds["train"].features == hub_ds["train"].features
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_dataset_dict_to_hub_bucket(self, temporary_bucket):
         ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]})
 
@@ -382,7 +402,6 @@ class TestPushToHub:
             files = sorted(item.path for item in self._api.list_bucket_tree(bucket_id, token=self._token))
             assert files == ["README.md", "data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_dataset_dict_to_hub_bucket_inside_dir(self, temporary_bucket):
         ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]})
 
@@ -403,7 +422,6 @@ class TestPushToHub:
             )
             assert files == ["my-dir/README.md", "my-dir/data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_dataset_to_hub_bucket(self, temporary_bucket):
         local_ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]})
 
@@ -420,7 +438,6 @@ class TestPushToHub:
             files = sorted(item.path for item in self._api.list_bucket_tree(bucket_id, token=self._token))
             assert files == ["README.md", "data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_dataset_to_hub_bucket_inside_dir(self, temporary_bucket):
         local_ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]})
 
@@ -1020,7 +1037,6 @@ class TestPushToHub:
             files = sorted(self._api.list_repo_files(ds_name, repo_type="dataset", token=self._token))
             assert files == [".gitattributes", "README.md", "data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_iterable_dataset_dict_to_hub_bucket(self, temporary_bucket):
         ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]}).to_iterable_dataset()
         local_ds = IterableDatasetDict({"train": ds})
@@ -1038,7 +1054,6 @@ class TestPushToHub:
             files = sorted(item.path for item in self._api.list_bucket_tree(bucket_id, token=self._token))
             assert files == ["README.md", "data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_iterable_dataset_to_hub_bucket(self, temporary_bucket):
         local_ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]}).to_iterable_dataset()
 
@@ -1055,7 +1070,6 @@ class TestPushToHub:
             files = sorted(item.path for item in self._api.list_bucket_tree(bucket_id, token=self._token))
             assert files == ["README.md", "data/train-00000-of-00001.parquet"]
 
-    @require_buckets_support_in_huggingface_hub
     def test_push_sharded_iterable_dataset_to_hub_bucket(self, temporary_bucket):
         local_ds = Dataset.from_dict({"x": [1, 2, 3], "y": [4, 5, 6]}).to_iterable_dataset(num_shards=3)
 
