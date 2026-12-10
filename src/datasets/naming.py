@@ -62,7 +62,11 @@ def filename_prefix_for_split(name, split):
 def filepattern_for_dataset_split(dataset_name, split, data_dir, filetype_suffix=None):
     prefix = filename_prefix_for_split(dataset_name, split)
     if filetype_suffix:
-        prefix += f".{filetype_suffix}"
+        # Generated files are either "{prefix}.{suffix}" or
+        # "{prefix}-{shard}-of-{total}.{suffix}". A separator character class
+        # matches both while keeping a neighbouring split such as "training"
+        # out of the results for "train".
+        return os.path.join(data_dir, f"{prefix}[.-]*{filetype_suffix}*")
     filepath = os.path.join(data_dir, prefix)
     return f"{filepath}*"
 
