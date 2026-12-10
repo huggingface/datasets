@@ -44,6 +44,7 @@ from ..utils.py_utils import asdict, first_non_null_value, zip_dict
 from .audio import Audio
 from .bio_sequence import BioSequence, encode_bio_seqrecord
 from .bio_structure import BioStructure, encode_bio_structure
+from .biosignal import Biosignal
 from .image import Image, encode_pil_image
 from .mesh import Mesh
 from .nifti import Nifti, encode_nibabel_image
@@ -1453,6 +1454,7 @@ FeatureType = Union[
     Nifti,
     BioSequence,
     BioStructure,
+    Biosignal,
 ]
 
 
@@ -1617,6 +1619,7 @@ _FEATURE_TYPES: dict[str, FeatureType] = {
     Nifti.__name__: Nifti,
     BioSequence.__name__: BioSequence,
     BioStructure.__name__: BioStructure,
+    Biosignal.__name__: Biosignal,
     Json.__name__: Json,
 }
 

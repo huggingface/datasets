@@ -96,11 +96,13 @@ DEFAULT_PATTERNS_ALL = {
 
 DEFAULT_PATTERNS_LOGS = {"logs": ["**/*.eval"]}
 DEFAULT_PATTERNS_HARBOR = {"test": ["**/task.toml", "**/instruction.md"]}
+DEFAULT_PATTERNS_BIDS = {"train": ["sub-*/**/sub-*", "*.json", "*.tsv"]}
 
 ALL_SPLIT_PATTERNS = [SPLIT_PATTERN_SHARDED]
 ALL_DEFAULT_PATTERNS = [
     DEFAULT_PATTERNS_LOGS,
     DEFAULT_PATTERNS_HARBOR,
+    DEFAULT_PATTERNS_BIDS,
     DEFAULT_PATTERNS_SPLIT_IN_DIR_NAME,
     DEFAULT_PATTERNS_SPLIT_IN_FILENAME,
     DEFAULT_PATTERNS_ALL,
@@ -256,6 +258,12 @@ def _is_unrequested_hidden_file_or_is_inside_unrequested_hidden_dir(matched_rel_
     return len(hidden_directories_in_path) != len(hidden_directories_in_pattern)
 
 
+def _split_bids_path(path: str) -> Optional[tuple[str, str]]:
+    """Split the path of a `sub-*` file below a `sub-<label>` directory into its BIDS root and the rest."""
+    match = re.match(r"^(?:(.*)[/\\])?(sub-[A-Za-z0-9]+[/\\](?:.*[/\\])?sub-[^/\\]+)$", path)
+    return (match.group(1) or "", match.group(2)) if match else None
+
+
 def _get_data_files_patterns(pattern_resolver: Callable[[str], list[str]]) -> dict[str, list[str]]:
     """
     Get the default pattern from a directory or repository by testing all the supported patterns.
@@ -285,6 +293,11 @@ def _get_data_files_patterns(pattern_resolver: Callable[[str], list[str]]) -> di
             return {split: [split_pattern.format(split=split)] for split in sorted_splits}
     # then check the default patterns based on train/valid/test splits
     for patterns_dict in ALL_DEFAULT_PATTERNS:
+        if patterns_dict is DEFAULT_PATTERNS_BIDS:
+            try:  # a BIDS dataset has sub-* folders and a dataset_description.json at its root
+                pattern_resolver("dataset_description.json")
+            except FileNotFoundError:
+                continue
         non_empty_splits = []
         for split, patterns in patterns_dict.items():
             for pattern in patterns:
