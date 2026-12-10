@@ -73,6 +73,12 @@ class OnAccess(enum.EnumMeta):
             member._on_access()
         return member
 
+    def __iter__(cls):
+        for member in super().__iter__():
+            if member._on_access:
+                member._on_access()
+            yield member
+
     def __call__(cls, value, names=None, *, module=None, qualname=None, type=None, start=1):
         obj = super().__call__(value, names, module=module, qualname=qualname, type=type, start=start)
         if isinstance(obj, enum.Enum) and obj._on_access:

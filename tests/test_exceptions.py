@@ -33,3 +33,13 @@ def test_error_not_deprecated(error, monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         error()
+
+
+def test_deprecated_enum_iteration_warns():
+    class DeprecatedMode(datasets.utils.deprecation_utils.DeprecatedEnum):
+        OLD = 1
+
+    with pytest.warns(FutureWarning, match="'DeprecatedMode' is deprecated"):
+        members = list(DeprecatedMode)
+
+    assert [member.name for member in members] == ["OLD"]
