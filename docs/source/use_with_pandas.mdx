@@ -23,7 +23,7 @@ To get Pandas DataFrames or Series instead, you can set the format of the datase
   col_0  col_1
 0     a    0.0
 1     b    0.0
->>> ds["data"]  # pd.Series
+>>> ds["col_0"]  # pd.Series
 0    a
 1    b
 2    c
@@ -79,5 +79,5 @@ And you can use [`Dataset.to_pandas`] to export a Dataset to a Pandas DataFrame:
 
 
 ```python
-df = Dataset.to_pandas()
+df = ds.to_pandas()
 ```
