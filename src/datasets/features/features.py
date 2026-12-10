@@ -2507,7 +2507,7 @@ def _is_null_feature(feature) -> bool:
 
 def _wrap_sequence_feature(seq: Sequence | LargeList, inner: Any) -> Sequence | LargeList:
     if isinstance(seq, List):
-        return List(inner)
+        return List(inner, length=seq.length)
     if isinstance(seq, LargeList):
         return LargeList(inner)
     return Sequence(inner, length=seq.length)

@@ -965,6 +965,27 @@ NESTED_COMPARISON = [
             Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
         ],
     ],
+    # Fixed-length List should preserve length during alignment
+    [
+        [
+            Features({"a": List(Value("int64"), length=3)}),
+            Features({"a": List(Value("int64"), length=3)}),
+        ],
+        [
+            Features({"a": List(Value("int64"), length=3)}),
+            Features({"a": List(Value("int64"), length=3)}),
+        ],
+    ],
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("null")}, length=3)}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+        ],
+    ],
 ]
 
 
