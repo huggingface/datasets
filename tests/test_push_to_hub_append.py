@@ -959,6 +959,24 @@ def test_append_parquet_cdc_version_gate(hub, tmp_path, monkeypatch, arrow_versi
     assert pq.read_table(destination).to_pydict() == {"x": [1, 2]}
 
 
+def test_append_parquet_zero_byte_dataset_uses_default_row_group_size(tmp_path):
+    from datasets import config
+    from datasets.io.parquet import _append_parquet_file
+
+    original = tmp_path / "original.parquet"
+    destination = tmp_path / "appended.parquet"
+    Dataset.from_dict({"x": []}).to_parquet(original)
+    dataset = Dataset.from_dict({"x": [None] * (config.DEFAULT_MAX_BATCH_SIZE + 1)})
+
+    _append_parquet_file(dataset, str(original), str(destination))
+
+    metadata = pq.read_metadata(destination)
+    assert [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)] == [
+        config.DEFAULT_MAX_BATCH_SIZE,
+        1,
+    ]
+
+
 @pytest.mark.parametrize("data_dir", ["./data", "data/", ".", "./custom/nested/"])
 def test_append_normalizes_data_dir_without_replacing_rows(hub, data_dir):
     Dataset.from_dict({"x": [1, 2]}).push_to_hub(hub.repo_id, data_dir=Path(data_dir).as_posix())

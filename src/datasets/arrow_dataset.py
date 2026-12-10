@@ -6091,11 +6091,9 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         from .arrow_writer import get_writer_batch_size_from_data_size, get_writer_batch_size_from_features
 
         dataset_nbytes = self._estimate_nbytes()
-        writer_batch_size = get_writer_batch_size_from_features(self.features)
-        if not writer_batch_size:
-            writer_batch_size = config.DEFAULT_MAX_BATCH_SIZE
-            if dataset_nbytes > 0:
-                writer_batch_size = get_writer_batch_size_from_data_size(len(self), dataset_nbytes)
+        writer_batch_size = get_writer_batch_size_from_features(self.features) or get_writer_batch_size_from_data_size(
+            len(self), dataset_nbytes
+        )
 
         # Find decodable columns, because if there are any, we need to:
         # embed the bytes from the files in the shards

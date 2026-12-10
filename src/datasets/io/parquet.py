@@ -225,12 +225,11 @@ class ParquetDatasetWriter:
     ):
         self.dataset = dataset
         self.path_or_buf = path_or_buf
-        self.batch_size = batch_size or get_writer_batch_size_from_features(dataset.features)
-        if not self.batch_size:
-            dataset_nbytes = dataset._estimate_nbytes()
-            self.batch_size = config.DEFAULT_MAX_BATCH_SIZE
-            if dataset_nbytes > 0:
-                self.batch_size = get_writer_batch_size_from_data_size(len(dataset), dataset_nbytes)
+        self.batch_size = (
+            batch_size
+            or get_writer_batch_size_from_features(dataset.features)
+            or get_writer_batch_size_from_data_size(len(dataset), dataset._estimate_nbytes())
+        )
         self.storage_options = storage_options or {}
         self.parquet_writer_kwargs = parquet_writer_kwargs
         if use_content_defined_chunking is True:
