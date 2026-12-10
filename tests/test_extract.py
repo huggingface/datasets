@@ -211,6 +211,29 @@ def test_tar_extract_insecure_files(
         assert error_log in record.msg
 
 
+def test_tar_extract_rejects_special_files(tmp_path, caplog):
+    import tarfile
+
+    archive_path = tmp_path / "special_files.tar"
+
+    with tarfile.open(archive_path, "w") as archive:
+        for name, member_type in [
+            ("fifo", tarfile.FIFOTYPE),
+            ("char_device", tarfile.CHRTYPE),
+            ("block_device", tarfile.BLKTYPE),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.type = member_type
+            archive.addfile(info)
+
+    with tarfile.open(archive_path) as archive:
+        members = list(TarExtractor.safemembers(archive, tmp_path / "extracted"))
+
+    assert members == []
+    assert len(caplog.records) == 3
+    assert all(record.levelname == "ERROR" for record in caplog.records)
+
+
 def test_is_zipfile_false_positive(tmpdir):
     # We should have less false positives than zipfile.is_zipfile
     # We do that by checking only the magic number
