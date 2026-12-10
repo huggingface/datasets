@@ -261,9 +261,10 @@ def _get_data_files_patterns(pattern_resolver: Callable[[str], list[str]]) -> di
     Get the default pattern from a directory or repository by testing all the supported patterns.
     The first patterns to return a non-empty list of data files is returned.
 
-    In order, it first tests if SPLIT_PATTERN_SHARDED works, otherwise it tests the patterns in ALL_DEFAULT_PATTERNS.
+    It checks for standard sharded splits first, then looks for additional default splits in directories and filenames.
     """
     # first check the split patterns like data/{split}-00000-of-00001.parquet
+    sharded_patterns = None
     for split_pattern in ALL_SPLIT_PATTERNS:
         pattern = split_pattern.replace("{split}", "*")
         try:
@@ -282,11 +283,20 @@ def _get_data_files_patterns(pattern_resolver: Callable[[str], list[str]]) -> di
             sorted_splits = [str(split) for split in DEFAULT_SPLITS if split in splits] + sorted(
                 splits - {str(split) for split in DEFAULT_SPLITS}
             )
-            return {split: [split_pattern.format(split=split)] for split in sorted_splits}
+            sharded_patterns = {split: [split_pattern.format(split=split)] for split in sorted_splits}
     # then check the default patterns based on train/valid/test splits
-    for patterns_dict in ALL_DEFAULT_PATTERNS:
+    # If sharded splits were found, only look for additional splits in the standard split patterns.
+    # Logs and Harbor patterns retain their existing precedence when there are no sharded splits.
+    patterns_dicts = (
+        [DEFAULT_PATTERNS_SPLIT_IN_DIR_NAME, DEFAULT_PATTERNS_SPLIT_IN_FILENAME]
+        if sharded_patterns is not None
+        else ALL_DEFAULT_PATTERNS
+    )
+    for patterns_dict in patterns_dicts:
         non_empty_splits = []
         for split, patterns in patterns_dict.items():
+            if sharded_patterns is not None and split in sharded_patterns:
+                continue
             for pattern in patterns:
                 try:
                     data_files = pattern_resolver(pattern)
@@ -296,7 +306,15 @@ def _get_data_files_patterns(pattern_resolver: Callable[[str], list[str]]) -> di
                     non_empty_splits.append(split)
                     break
         if non_empty_splits:
+            if sharded_patterns is not None:
+                sharded_patterns.update({split: patterns_dict[split] for split in non_empty_splits})
+                continue
             return {split: patterns_dict[split] for split in non_empty_splits}
+    if sharded_patterns is not None:
+        sorted_splits = [str(split) for split in DEFAULT_SPLITS if split in sharded_patterns] + sorted(
+            set(sharded_patterns) - {str(split) for split in DEFAULT_SPLITS}
+        )
+        return {split: sharded_patterns[split] for split in sorted_splits}
     raise FileNotFoundError(f"Couldn't resolve pattern {pattern} with resolver {pattern_resolver}")
 
 
@@ -488,7 +506,7 @@ def get_data_patterns(base_path: str, download_config: Optional[DownloadConfig] 
          'test': ['data/test-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9]*.*'],
          'random': ['data/random-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9]*.*']}
 
-    In order, it first tests if SPLIT_PATTERN_SHARDED works, otherwise it tests the patterns in ALL_DEFAULT_PATTERNS.
+    It checks for standard sharded splits first, then looks for additional default splits in directories and filenames.
     """
     resolver = partial(resolve_pattern, base_path=base_path, download_config=download_config)
     try:
