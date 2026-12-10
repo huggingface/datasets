@@ -1363,9 +1363,7 @@ class GeneratorBasedBuilder(DatasetBuilder):
         else:
             split_info = split_generator.split_info
 
-        SUFFIX = "-JJJJJ-SSSSS-of-NNNNN"
-        fname = f"{self.dataset_name}-{split_generator.name}{SUFFIX}.{file_format}"
-        fpath = posixpath.join(self._output_dir, fname)
+        fpath_prefix = posixpath.join(self._output_dir, f"{self.dataset_name}-{split_generator.name}")
 
         if num_proc and num_proc > 1:
             num_original_shards = _number_of_shards_in_gen_kwargs(split_generator.gen_kwargs)
@@ -1387,7 +1385,7 @@ class GeneratorBasedBuilder(DatasetBuilder):
         )
 
         _prepare_split_args = {
-            "fpath": fpath,
+            "fpath_prefix": fpath_prefix,
             "file_format": file_format,
             "max_shard_size": max_shard_size,
             "split_info": split_info,
@@ -1475,8 +1473,8 @@ class GeneratorBasedBuilder(DatasetBuilder):
                 shard_id, job_id = shard_and_job
                 global_shard_id = sum(shards_per_job[:job_id]) + shard_id
                 self._rename(
-                    fpath.replace("SSSSS", f"{shard_id:05d}").replace("JJJJJ", f"{job_id:05d}"),
-                    fpath.replace("JJJJJ-SSSSS", f"{global_shard_id:05d}").replace("NNNNN", f"{total_shards:05d}"),
+                    f"{fpath_prefix}-{job_id:05d}-{shard_id:05d}-of-NNNNN.{file_format}",
+                    f"{fpath_prefix}-{global_shard_id:05d}-of-{total_shards:05d}.{file_format}",
                 )
 
             shards_and_jobs = [
@@ -1490,11 +1488,9 @@ class GeneratorBasedBuilder(DatasetBuilder):
                 shard_length for shard_lengths in shard_lengths_per_job for shard_length in shard_lengths
             ]
         else:
-            # don't use any pattern
-            shard_id, job_id = 0, 0
             self._rename(
-                fpath.replace("SSSSS", f"{shard_id:05d}").replace("JJJJJ", f"{job_id:05d}"),
-                fpath.replace(SUFFIX, ""),
+                f"{fpath_prefix}-00000-00000-of-NNNNN.{file_format}",
+                f"{fpath_prefix}.{file_format}",
             )
 
         if total_original_shards > 1 and config.SAVE_ORIGINAL_SHARD_LENGTHS:
@@ -1510,7 +1506,7 @@ class GeneratorBasedBuilder(DatasetBuilder):
     def _prepare_split_single(
         self,
         gen_kwargs: dict,
-        fpath: str,
+        fpath_prefix: str,
         file_format: str,
         max_shard_size: int,
         split_info: SplitInfo,
@@ -1529,7 +1525,7 @@ class GeneratorBasedBuilder(DatasetBuilder):
         try:
             writer = writer_class(
                 features=self.info.features,
-                path=fpath.replace("SSSSS", f"{shard_id:05d}").replace("JJJJJ", f"{job_id:05d}"),
+                path=f"{fpath_prefix}-{job_id:05d}-{shard_id:05d}-of-NNNNN.{file_format}",
                 writer_batch_size=self._writer_batch_size,
                 storage_options=self._fs.storage_options,
                 embed_local_files=embed_local_files,
@@ -1548,7 +1544,7 @@ class GeneratorBasedBuilder(DatasetBuilder):
                         shard_id += 1
                         writer = writer_class(
                             features=writer._features,
-                            path=fpath.replace("SSSSS", f"{shard_id:05d}").replace("JJJJJ", f"{job_id:05d}"),
+                            path=f"{fpath_prefix}-{job_id:05d}-{shard_id:05d}-of-NNNNN.{file_format}",
                             writer_batch_size=self._writer_batch_size,
                             storage_options=self._fs.storage_options,
                             embed_local_files=embed_local_files,
