@@ -34,6 +34,15 @@ def test_split_gen_kwargs(gen_kwargs, max_num_jobs, expected):
     assert out == expected
 
 
+def test_split_gen_kwargs_single_shard_copies_list_values():
+    gen_kwargs = {"shards": ["only-shard"]}
+
+    split_kwargs = _split_gen_kwargs(gen_kwargs, max_num_jobs=4)
+    split_kwargs[0]["shards"].clear()
+
+    assert gen_kwargs == {"shards": ["only-shard"]}
+
+
 @pytest.mark.parametrize(
     "gen_kwargs, expected",
     [
