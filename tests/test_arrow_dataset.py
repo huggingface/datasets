@@ -2984,6 +2984,12 @@ class BaseDatasetTest(TestCase):
                 with dset.take(0) as taken:
                     self.assertEqual(len(taken), 0)
 
+    def test_skip_rejects_negative_n(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir) as dset:
+                with self.assertRaisesRegex(ValueError, "must be non-negative"):
+                    dset.skip(-1)
+
     def test_flatten_indices(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
             with self._create_dummy_dataset(in_memory, tmp_dir) as dset:
