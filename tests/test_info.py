@@ -57,6 +57,18 @@ def test_dataset_info_dump_and_reload(tmp_path, dataset_info: DatasetInfo):
     assert os.path.exists(os.path.join(tmp_path, "dataset_info.json"))
 
 
+def test_dataset_info_write_removes_stale_license(tmp_path):
+    dataset_info_dir = str(tmp_path)
+    license_path = tmp_path / "LICENSE"
+    DatasetInfo(license="MIT").write_to_directory(dataset_info_dir)
+    assert license_path.read_text() == "MIT"
+
+    DatasetInfo(license="").write_to_directory(dataset_info_dir)
+
+    assert not license_path.exists()
+    assert DatasetInfo.from_directory(dataset_info_dir).license == ""
+
+
 def test_dataset_info_to_yaml_dict():
     dataset_info = DatasetInfo(
         description="foo",
