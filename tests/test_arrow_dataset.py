@@ -4947,6 +4947,43 @@ def test_dataset_with_torch_dataloader(dataset, batch_size):
         assert getitem_call_count == len(dataset) // batch_size + int(len(dataset) % batch_size > 0)
 
 
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "replacement, feature",
+    [("rendered 42", Value("string")), ({"text": "rendered 42"}, {"text": Value("string")})],
+    ids=["string", "struct"],
+)
+def test_map_replaces_list_of_json(batched, replacement, feature):
+    dataset = Dataset.from_dict(
+        {"messages": [[{"role": "user"}], [{"role": "assistant", "thinking": "next"}]]},
+        features=Features({"messages": List(Json())}),
+    )
+
+    def render(examples):
+        return {"messages": [replacement] * len(examples["messages"]) if batched else replacement}
+
+    mapped = dataset.map(render, batched=batched)
+    assert mapped.features == Features({"messages": feature})
+    assert mapped.to_dict() == {"messages": [replacement, replacement]}
+
+
+def test_map_list_json_to_binary_survives_disk_roundtrip(tmp_path):
+    dataset = Dataset.from_dict(
+        {"messages": [[{"role": "user"}], [{"role": "assistant", "thinking": "next"}]]},
+        features=Features({"messages": List(Json())}),
+    )
+    payloads = [b"\x00\xff\nA", b"\x80\x00B"]
+    mapped = dataset.map(lambda _: {"messages": payloads}, batched=True)
+    assert mapped.features == Features({"messages": Value("binary")})
+    assert mapped.to_dict() == {"messages": payloads}
+
+    path = tmp_path / "mapped"
+    mapped.save_to_disk(path)
+    restored = load_from_disk(path)
+    assert restored.features == mapped.features
+    assert restored.to_dict() == mapped.to_dict()
+
+
 @pytest.mark.parametrize("return_lazy_dict", [True, False, "mix"])
 def test_map_cases(return_lazy_dict):
     def f(x):
