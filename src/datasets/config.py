@@ -53,7 +53,7 @@ if USE_TORCH in ENV_VARS_TRUE_AND_AUTO_VALUES and USE_TF not in ENV_VARS_TRUE_VA
             TORCH_VERSION = version.parse(importlib.metadata.version("torch"))
             logger.debug(f"PyTorch version {TORCH_VERSION} available.")
         except importlib.metadata.PackageNotFoundError:
-            pass
+            TORCH_AVAILABLE = False
 else:
     logger.info("Disabling PyTorch because USE_TF is set")
 
