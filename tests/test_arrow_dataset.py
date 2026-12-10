@@ -3671,6 +3671,32 @@ class MiscellaneousDatasetTest(TestCase):
         assert storage.null_count == 2
         assert test_dataset[:] == {"col": [None, None]}
 
+    def test_map_string_over_list_of_json_column_infers_string(self):
+        # Regression test: map() must not store a string returned over a List(Json)
+        # column as the list of its characters. A value that does not fit the tried
+        # type falls back to the inferred one, as an int already did.
+        messages = [
+            [{"role": "user", "content": "hi"}],
+            [{"role": "assistant", "content": "ok", "thinking": "t"}],
+        ]
+        test_dataset = Dataset.from_dict(
+            {"messages": messages}, features=Features({"messages": List(Json())})
+        )
+
+        mapped = test_dataset.map(lambda row: {"messages": "rendered 42"})
+        assert mapped.features == Features({"messages": Value("string")})
+        assert mapped["messages"] == ["rendered 42", "rendered 42"]
+
+        # an int over the same column already took the fallback path; keep it that way
+        mapped = test_dataset.map(lambda row: {"messages": 7})
+        assert mapped.features == Features({"messages": Value("int64")})
+        assert mapped["messages"] == [7, 7]
+
+        # a value that does fit the tried type must still be written as List(Json)
+        mapped = test_dataset.map(lambda row: {"messages": [{"role": "user", "content": "new"}]})
+        assert mapped.features == Features({"messages": List(Json())})
+        assert mapped["messages"] == [[{"role": "user", "content": "new"}]] * 2
+
     def test_concatenate_mixed_memory_and_disk(self):
         data1, data2, data3 = {"id": [0, 1, 2]}, {"id": [3, 4, 5]}, {"id": [6, 7]}
         info1 = DatasetInfo(description="Dataset1")

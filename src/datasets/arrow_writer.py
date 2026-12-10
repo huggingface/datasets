@@ -362,7 +362,14 @@ class TypedSequence:
                 # json encode if needed
                 if json_field_paths:
                     for json_field_path in json_field_paths:
-                        examples = [json_encode_field(examples, json_field_path) for examples in examples]
+                        # When a type is only being tried, a value that does not fit it
+                        # must raise so the inferred type is used instead. Encoding a
+                        # string or dict as a list would silently store its characters
+                        # or keys.
+                        examples = [
+                            json_encode_field(example, json_field_path, strict=self.trying_type)
+                            for example in examples
+                        ]
                 # to arrow array
                 out = pa.array(cast_to_python_objects(examples, only_1d_for_numpy=True))
                 # cast to json type if needed
