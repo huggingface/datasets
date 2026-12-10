@@ -3719,6 +3719,37 @@ def test_interleave_datasets_with_features(
     assert merged_dataset.features == features
 
 
+@pytest.mark.parametrize("format_type", [None, "arrow"])
+@pytest.mark.parametrize("first_source_length", [1, 2])
+def test_interleave_datasets_prefetch_errors_follow_stopping_strategy(format_type, first_source_length):
+    def generate_rows():
+        for i in range(first_source_length):
+            yield i, {"id": i}
+
+    def generate_tables():
+        yield 0, pa.table({"id": list(range(first_source_length))})
+
+    def generate_unavailable_source():
+        raise RuntimeError("source unavailable")
+
+    if format_type == "arrow":
+        first = ArrowExamplesIterable(generate_tables, {})
+        second = ArrowExamplesIterable(generate_unavailable_source, {})
+    else:
+        first = ExamplesIterable(generate_rows, {})
+        second = ExamplesIterable(generate_unavailable_source, {})
+
+    features = Features({"id": Value("int64")})
+    sources = [IterableDataset(source, info=DatasetInfo(features=features)) for source in (first, second)]
+    combined = interleave_datasets(sources, stopping_strategy="first_exhausted").with_format(format_type)
+    if first_source_length == 1:
+        expected = [pa.table({"id": [0]})] if format_type == "arrow" else [{"id": 0}]
+        assert list(combined) == expected
+    else:
+        with pytest.raises(RuntimeError, match="source unavailable"):
+            list(combined)
+
+
 def test_interleave_datasets_with_oversampling():
     # Test hardcoded results
     d1 = IterableDataset(ExamplesIterable((lambda: (yield from [(i, {"a": i}) for i in [0, 1, 2]])), {}))
