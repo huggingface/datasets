@@ -3318,6 +3318,14 @@ def test_iterable_dataset_skip_or_take_after_split_by_node(method, after_split_b
         ) == len(list(distributed_dataset))
 
 
+@pytest.mark.parametrize("column", [[10, 20], np.array([10, 20])], ids=["list", "numpy"])
+def test_iterable_dataset_add_column_too_short(column):
+    dataset = IterableDataset.from_dict({"a": [1, 2, 3]})
+    assert list(dataset.add_column("b", column).take(2)) == [{"a": 1, "b": 10}, {"a": 2, "b": 20}]
+    with pytest.raises(ValueError, match="Error when adding b: the column has only 2 values"):
+        list(dataset.add_column("b", column))
+
+
 def test_iterable_dataset_add_column(dataset_with_several_columns: IterableDataset):
     new_column = list(range(3 * DEFAULT_N_EXAMPLES))
     new_dataset = dataset_with_several_columns.add_column("new_column", new_column)
