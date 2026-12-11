@@ -9,7 +9,7 @@ This loader is provided as a separate guide because it does not follow the usual
 The loader depends on the [`tsfile`](https://pypi.org/project/tsfile/) Python package:
 
 ```bash
-pip install "tsfile>=2.3.0"
+pip install "tsfile>=2.5.0"
 ```
 
 ## Data model and output layout
@@ -56,10 +56,11 @@ Map files to splits explicitly:
 
 ## Streaming remote files
 
-With `tsfile>=2.5.0`, remote files can be read in streaming mode without first
-copying the entire file to local storage:
+Use `streaming=True` to read a remote TsFile without first downloading the entire file.
+Replace the example URL with the URL of your TsFile.
 
 ```py
+>>> from datasets import load_dataset
 >>> dataset = load_dataset(
 ...     "tsfile",
 ...     data_files="https://example.com/data.tsfile",
@@ -69,10 +70,9 @@ copying the entire file to local storage:
 >>> row = next(iter(dataset))
 ```
 
-The remote filesystem must support seeking; HTTP servers must support byte-range
-requests. Authentication and caching are handled by Hugging Face and fsspec.
-Each output row still contains one device's full time series, so streaming does
-not make the memory needed for an individual device constant.
+The remote filesystem must support seeking. For HTTP URLs, the server must support
+byte-range requests. Streaming still assembles one device's full time series per
+output row.
 
 ## Example dataset on the Hub
 
@@ -175,7 +175,7 @@ By default, an unreadable or non-TsFile input raises an error. Set `on_bad_files
 
 Two parameters control memory usage:
 
-- `input_batch_size` (default `65_536`) — maximum number of rows fetched per Arrow batch from `TsFileReader.query_table`. Bounds peak memory while streaming a single device.
+- `input_batch_size` (default `65_536`) — maximum number of source records fetched per Arrow batch from `TsFileReader.query_table`.
 - `output_batch_size` (default `32`) — number of devices packed into each Arrow record batch yielded to the writer. Smaller values give more responsive progress reporting; larger values reduce per-batch overhead.
 
 ```py
@@ -187,6 +187,6 @@ Two parameters control memory usage:
 ... )
 ```
 
-Peak memory is bounded by the payload of a single device across the split, not by the size of the split as a whole.
+The loader assembles a device's full time series across the split before emitting its row. Memory usage also depends on the devices held in the current output batch.
 
 See [`~datasets.packaged_modules.tsfile.TsFileConfig`] for the full list of parameters.
