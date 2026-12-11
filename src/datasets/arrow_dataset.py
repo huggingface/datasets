@@ -87,7 +87,7 @@ from .data_files import (
     sanitize_patterns,
 )
 from .download.streaming_download_manager import xgetsize
-from .features import Audio, ClassLabel, Features, Image, List, Value, Video
+from .features import ClassLabel, Features, List, Value
 from .features.features import (
     FeatureType,
     _align_features,
@@ -2349,6 +2349,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         """Flatten the table.
         Each column with a struct type is flattened into one column per struct field.
         Other columns are left unchanged.
+        Subfields inherit their parent column's formatting selection.
 
         Args:
             new_fingerprint (`str`, *optional*):
@@ -2386,6 +2387,9 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 break
         dataset.info.features = self._info.features.flatten(max_depth=max_depth)
         dataset.info.features = Features({col: dataset.info.features[col] for col in dataset.data.column_names})
+        if self._format_columns is not None:
+            formatted_features = Features({col: self._info.features[col] for col in self._format_columns})
+            dataset._format_columns = list(formatted_features.flatten(max_depth=max_depth))
         dataset._data = update_metadata_with_features(dataset._data, dataset.features)
         logger.info(f"Flattened dataset from depth {depth} to depth {1 if depth + 1 < max_depth else 'unknown'}.")
         dataset._fingerprint = new_fingerprint
@@ -5833,7 +5837,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
 
             def extra_nbytes_visitor(array, feature):
                 nonlocal extra_nbytes
-                if isinstance(feature, (Audio, Image, Video)):
+                if hasattr(feature, "embed_storage"):  # same check as embed_table_storage: files that get embedded
                     for x in array.to_pylist():
                         if x is not None and x["bytes"] is None and x["path"] is not None:
                             size = xgetsize(x["path"])
@@ -7740,6 +7744,10 @@ def _get_updated_dataset_card(
     else:
         new_legacy_dataset_infos = None
     # push to README
+    if "HF_JOB_ID" in os.environ:  # set inside Hugging Face Jobs
+        tags = dataset_card_data.get("tags") or []
+        if "hf_jobs" not in tags:
+            dataset_card_data["tags"] = tags + ["hf_jobs"]
     DatasetInfosDict({config_name: info_to_dump}).to_dataset_card_data(dataset_card_data)
     MetadataConfigs(configs_to_dump).to_dataset_card_data(dataset_card_data)
     new_dataset_card = DatasetCard(f"---\n{dataset_card_data}\n---\n") if dataset_card is None else dataset_card

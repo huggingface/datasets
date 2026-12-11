@@ -33,15 +33,21 @@ from datasets.dataset_dict import DatasetDict
 from datasets.features import (
     Array2D,
     Array3D,
+    BioSequence,
+    BioStructure,
     ClassLabel,
     Features,
     Image,
     Json,
     LargeList,
     List,
+    Mesh,
+    Nifti,
+    Pdf,
     Translation,
     TranslationVariableLanguages,
     Value,
+    Video,
 )
 from datasets.info import DatasetInfo
 from datasets.iterable_dataset import IterableDataset
@@ -1013,6 +1019,39 @@ class BaseDatasetTest(TestCase):
                         )
                         self.assertNotEqual(dset._fingerprint, fingerprint)
                         assert_arrow_metadata_are_synced_with_dataset_features(dset)
+
+    def test_flatten_formatted(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with Dataset.from_dict(
+                {"meta": [{"score": 1}, {"score": 2}], "label": ["a", "b"], "meta.extra": [3, 4]}
+            ) as dset:
+                with self._to(in_memory, tmp_dir, dset) as dset:
+                    dset.set_format("numpy", columns=["meta"], dtype=np.int32)
+                    with dset.flatten() as flattened:
+                        batch = flattened[:]
+                        self.assertEqual(set(batch), {"meta.score"})
+                        self.assertIsInstance(batch["meta.score"], np.ndarray)
+                        self.assertEqual(batch["meta.score"].dtype, np.int32)
+                        npt.assert_array_equal(batch["meta.score"], [1, 2])
+                    self.assertEqual(set(dset[:]), {"meta"})
+
+    def test_flatten_unformatted_struct(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with Dataset.from_dict({"meta": [{"score": 1}, {"score": 2}], "label": [10, 20]}) as dset:
+                with self._to(in_memory, tmp_dir, dset) as dset:
+                    for output_all_columns in [False, True]:
+                        dset.set_format(
+                            "numpy", columns=["label"], dtype=np.int32, output_all_columns=output_all_columns
+                        )
+                        with self.subTest(output_all_columns=output_all_columns), dset.flatten() as flattened:
+                            batch = flattened[:]
+                            npt.assert_array_equal(batch["label"], [10, 20])
+                            self.assertEqual(batch["label"].dtype, np.int32)
+                            if output_all_columns:
+                                self.assertEqual(set(batch), {"label", "meta.score"})
+                                self.assertEqual(batch["meta.score"], [1, 2])
+                            else:
+                                self.assertEqual(set(batch), {"label"})
 
     @require_pil
     def test_flatten_complex_image(self, in_memory):
@@ -4788,6 +4827,16 @@ class StratifiedTest(TestCase):
             assert len(d1["train"]["text"]) + len(d1["test"]["text"]) == y.size
             assert len(d1["train"]["text"]) == train_size
             assert len(d1["test"]["text"]) == test_size
+
+
+@pytest.mark.parametrize("feature_cls", [BioSequence, BioStructure, Image, Mesh, Nifti, Pdf, Video])
+def test_dataset_estimate_nbytes_counts_external_files(feature_cls, tmp_path):
+    # the size of files referenced by path decides the number of shards and the row group size in push_to_hub,
+    # so it must be counted for every feature whose files get embedded
+    path = tmp_path / "file.bin"
+    path.write_bytes(b"0" * 100_000)
+    ds = Dataset.from_dict({"x": [{"bytes": None, "path": str(path)}] * 10}, features=Features({"x": feature_cls()}))
+    assert ds._estimate_nbytes() > 0.9 * 10 * 100_000
 
 
 def test_dataset_estimate_nbytes(image_file):
