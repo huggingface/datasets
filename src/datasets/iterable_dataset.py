@@ -1332,9 +1332,12 @@ class RandomlyCyclingMultiSourcesExamplesIterable(CyclingMultiSourcesExamplesIte
     def shuffle_data_sources(self, generator: np.random.Generator) -> "RandomlyCyclingMultiSourcesExamplesIterable":
         """Shuffle the data sources of each wrapped examples iterable."""
         ex_iterables = [ex_iterable.shuffle_data_sources(generator) for ex_iterable in self.ex_iterables]
+        # Mix the new generator with the current one so that the interleaving seed is not lost,
+        # e.g. when set_epoch() reshuffles the data sources with a generator that only depends on the epoch.
+        seeds = [deepcopy(rng).integers(0, 1 << 63) for rng in (self.generator, generator)]
         return RandomlyCyclingMultiSourcesExamplesIterable(
             ex_iterables,
-            generator=generator,
+            generator=np.random.default_rng(seeds),
             probabilities=self.probabilities,
             stopping_strategy=self.stopping_strategy,
         )
