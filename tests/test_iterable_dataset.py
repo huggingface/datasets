@@ -27,6 +27,7 @@ from datasets.combine import concatenate_datasets, interleave_datasets
 from datasets.dataset_dict import IterableDatasetDict
 from datasets.distributed import split_dataset_by_node
 from datasets.features import (
+    Audio,
     ClassLabel,
     Features,
     Image,
@@ -4637,3 +4638,88 @@ def test_iterable_dataset_push_to_hub_more_shards_with_unpicklable_source(offlin
 def _gen_lines_from_handle(fh):
     for line in fh:
         yield {"id": int(line)}
+
+
+def _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads, embed_external_files=False):
+    return dataset._push_parquet_shards_to_hub(
+        resolved_output_path=HfFileSystemResolvedRepositoryPath(
+            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
+        ),
+        data_dir="data",
+        split="train",
+        token=None,
+        create_pr=False,
+        max_shard_size=None,
+        num_shards=num_shards,
+        embed_external_files=embed_external_files,
+        num_proc=None,
+        num_threads=num_threads,
+    )
+
+
+@pytest.mark.parametrize(
+    "source_shards, num_shards, expected_max_concurrent",
+    [(1, 3, 1), (3, 7, 3), (4, 2, 2), (4, 4, 3), (2, 7, 2), (5, 3, 3)],
+)
+def test_iterable_dataset_push_to_hub_with_threads_uploads_the_same_shards(
+    recorded_parquet_uploads, source_shards, num_shards, expected_max_concurrent
+):
+    dataset = Dataset.from_dict({"id": list(range(20))}).to_iterable_dataset(num_shards=source_shards)
+    uploads, max_concurrent = {}, {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        recorded_parquet_uploads.max_concurrent = 0
+        additions, _, _, split_info, _ = _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+        max_concurrent[num_threads] = recorded_parquet_uploads.max_concurrent
+        assert sorted(addition.path_in_repo for addition in additions) == sorted(uploads[num_threads])
+        assert split_info.num_examples == 20
+    assert sorted(uploads[0]) == [f"data/train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
+    assert uploads[3] == uploads[0]
+    assert max_concurrent[0] == 1
+    # each thread handles whole input shards
+    assert max_concurrent[3] == expected_max_concurrent
+
+
+def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_parquet_uploads, tmp_path):
+    data_dir = Path(__file__).parent / "features" / "data"
+    image_files = [data_dir / "test_image_rgb.jpg", data_dir / "test_image_rgba.png"]
+    audio_files = [
+        data_dir / "test_audio_44100.wav",
+        data_dir / "test_audio_16000.mp3",
+        data_dir / "test_audio_44100.mp3",
+    ]
+    num_rows = 6
+    features = Features({"image": Image(), "audio": Audio()})
+    dataset = (
+        Dataset.from_dict(
+            {
+                "image": [str(image_files[i % len(image_files)]) for i in range(num_rows)],
+                "audio": [str(audio_files[i % len(audio_files)]) for i in range(num_rows)],
+            }
+        )
+        .cast(features)  # casting the paths doesn't need Pillow or torchcodec, unlike encoding them
+        .to_iterable_dataset(num_shards=3)
+    )
+    uploads = {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        _push_iterable_parquet_shards_with_threads(
+            dataset, num_shards=3, num_threads=num_threads, embed_external_files=True
+        )
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+    assert uploads[3] == uploads[0]
+
+    # load the uploaded shards back: each row has the bytes of its own image and audio file
+    paths = []
+    for path_in_repo, content in sorted(uploads[3].items()):
+        paths.append(tmp_path / os.path.basename(path_in_repo))
+        paths[-1].write_bytes(content)
+    reloaded = Dataset.from_parquet([str(path) for path in paths], cache_dir=str(tmp_path / "cache"))
+    assert reloaded.features == features
+    reloaded = reloaded.cast(Features({"image": Image(decode=False), "audio": Audio(decode=False)}))
+    assert len(reloaded) == num_rows
+    for i, row in enumerate(reloaded):
+        image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
+        assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
+        assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
