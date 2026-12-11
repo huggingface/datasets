@@ -2826,6 +2826,18 @@ def test_iterable_dataset_interleave_dataset_deterministic_across_iterations():
     assert first_result == second_result, "Results should be identical across iterations when using same seed"
 
 
+def test_iterable_dataset_interleave_datasets_seed_after_set_epoch():
+    def source_sequence(seed, epoch):
+        ds = [IterableDataset.from_generator(gen_with_id, gen_kwargs={"shard": [0], "value": i}) for i in range(2)]
+        ds = interleave_datasets(ds, probabilities=[0.5, 0.5], seed=seed, stopping_strategy="all_exhausted")
+        ds.set_epoch(epoch)
+        return [example["value"] for example in ds]
+
+    assert source_sequence(0, epoch=1) == source_sequence(0, epoch=1)
+    assert source_sequence(0, epoch=1) != source_sequence(1, epoch=1)
+    assert source_sequence(0, epoch=1) != source_sequence(0, epoch=2)
+
+
 @pytest.mark.parametrize("batch_size", [4, 5])
 @pytest.mark.parametrize("drop_last_batch", [False, True])
 def test_iterable_dataset_iter_batch(batch_size, drop_last_batch):
