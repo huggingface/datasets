@@ -987,6 +987,17 @@ NESTED_COMPARISON = [
             Features({"a": List(List({"y": Value("string")}))}),
         ],
     ],
+    # Same in a fixed-length list, which keeps its length
+    [
+        [
+            Features({"a": List({"y": Value("null")}, length=2)}),
+            Features({"a": List({"y": Value("string")}, length=2)}),
+        ],
+        [
+            Features({"a": List({"y": Value("string")}, length=2)}),
+            Features({"a": List({"y": Value("string")}, length=2)}),
+        ],
+    ],
 ]
 
 
