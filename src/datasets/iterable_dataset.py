@@ -75,7 +75,6 @@ from .utils.py_utils import (
     Literal,
     convert_file_size_to_int,
     iflatmap_unordered,
-    iflatmap_unordered_in_threads,
 )
 from .utils.sharding import _merge_gen_kwargs, _number_of_shards_in_gen_kwargs, _shuffle_gen_kwargs, _split_gen_kwargs
 from .utils.typing import PathLike
@@ -5450,20 +5449,21 @@ class IterableDataset(DatasetInfoMixin):
             desc=desc,
         )
         with (
-            contextlib.nullcontext()
-            if num_proc is None or num_proc < 1
-            else mp.get_context("spawn").Pool(num_proc) as pool
+            mp.get_context("spawn").Pool(num_proc)
+            if num_proc is not None and num_proc >= 1
+            else concurrent.futures.ThreadPoolExecutor(num_threads)
+            if num_threads > 1
+            else contextlib.nullcontext() as pool
         ):
-            if num_threads > 1:
-                update_stream = iflatmap_unordered_in_threads(
-                    num_threads, IterableDataset._push_parquet_shards_to_hub_single, kwargs_iterable=kwargs_iterable
+            update_stream = (
+                IterableDataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
+                if pool is None
+                else iflatmap_unordered(
+                    pool,
+                    IterableDataset._push_parquet_shards_to_hub_single,
+                    kwargs_iterable=kwargs_iterable,
                 )
-            elif pool is None:
-                update_stream = IterableDataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
-            else:
-                update_stream = iflatmap_unordered(
-                    pool, IterableDataset._push_parquet_shards_to_hub_single, kwargs_iterable=kwargs_iterable
-                )
+            )
             for job_id, done, content in update_stream:
                 if not done:
                     pbar.update(content)
@@ -5474,7 +5474,8 @@ class IterableDataset(DatasetInfoMixin):
                     dataset_nbytes += job_dataset_nbytes
                     num_examples += job_num_examples
                     features = job_features
-            if pool is not None:
+            if num_proc is not None and num_proc >= 1:
+                # the threads of a ThreadPoolExecutor are joined when exiting the context manager
                 pool.close()
                 pool.join()
 

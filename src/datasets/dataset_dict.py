@@ -2605,6 +2605,7 @@ def _push_to_repo(
             num_shards=num_shards,
             embed_external_files=embed_external_files,
             num_proc=num_proc,
+            num_threads=num_threads,
         )
     api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
     resolved_output_path = HfFileSystemResolvedRepositoryPath(

@@ -38,6 +38,7 @@ import weakref
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from collections.abc import Sequence as Sequence_
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial, wraps
 from math import ceil, floor
@@ -142,7 +143,6 @@ from .utils.py_utils import (
     convert_file_size_to_int,
     glob_pattern_to_regex,
     iflatmap_unordered,
-    iflatmap_unordered_in_threads,
     string_to_dict,
 )
 from .utils.stratify import stratified_shuffle_split_generate_indices
@@ -6158,20 +6158,21 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             desc=desc,
         )
         with (
-            contextlib.nullcontext()
-            if num_proc is None or num_proc < 1
-            else mp.get_context("spawn").Pool(num_proc) as pool
+            mp.get_context("spawn").Pool(num_proc)
+            if num_proc is not None and num_proc >= 1
+            else ThreadPoolExecutor(num_threads)
+            if num_threads > 1
+            else contextlib.nullcontext() as pool
         ):
-            if num_threads > 1:
-                update_stream = iflatmap_unordered_in_threads(
-                    num_threads, Dataset._push_parquet_shards_to_hub_single, kwargs_iterable=kwargs_iterable
+            update_stream = (
+                Dataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
+                if pool is None
+                else iflatmap_unordered(
+                    pool,
+                    Dataset._push_parquet_shards_to_hub_single,
+                    kwargs_iterable=kwargs_iterable,
                 )
-            elif pool is None:
-                update_stream = Dataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
-            else:
-                update_stream = iflatmap_unordered(
-                    pool, Dataset._push_parquet_shards_to_hub_single, kwargs_iterable=kwargs_iterable
-                )
+            )
             completed_jobs = {}
             for job_id, done, content in update_stream:
                 if not done:
@@ -6930,6 +6931,7 @@ def _append_to_repo(
     num_shards: Optional[dict[str, Optional[int]]],
     embed_external_files: bool,
     num_proc: Optional[int],
+    num_threads: Optional[int] = None,
 ) -> CommitInfo:
     """Append against a single snapshot so a concurrent push cannot silently discard rows."""
     data_dir = posixpath.normpath(data_dir).lstrip("/") or "."
@@ -7046,6 +7048,7 @@ def _append_to_repo(
                     num_shards=(num_shards or {}).get(split),
                     embed_external_files=embed_external_files,
                     num_proc=num_proc,
+                    num_threads=num_threads,
                 )
                 deleted_size = 0
                 renames = {}
@@ -7144,6 +7147,7 @@ def _push_to_repo(
             num_shards={split: num_shards},
             embed_external_files=embed_external_files,
             num_proc=num_proc,
+            num_threads=num_threads,
         )
     api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
     resolved_output_path = HfFileSystemResolvedRepositoryPath(
