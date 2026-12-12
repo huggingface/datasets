@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import inspect
 import itertools
+import os
 import re
 import sys
 import tempfile
@@ -1393,6 +1394,95 @@ def _table_output_to_arrow(output) -> pa.Table:
     return output
 
 
+class _AsyncMapLoopCache:
+    """One event loop per (process, thread), reused across the iterations of an async map step.
+
+    A loop cannot be shared between processes (its epoll/kqueue fd is not valid in a forked child, so a DataLoader
+    worker needs its own) nor run by several threads at once, hence the (process, thread) key. Keeping the loop
+    alive instead of creating a new one per iteration lets an async map function hold asyncio objects across two
+    "iter()" calls: an asyncio.Semaphore, Lock, Event, Queue or an aiohttp session binds itself to the loop of its
+    first use and then refuses to run from any other one.
+
+    The loops live as long as this cache. Since derived datasets and per-epoch/per-worker copies share it (they are
+    shallow copies), it dies with the last of them, which is when the loops are closed.
+    """
+
+    def __init__(self) -> None:
+        self._loops: dict[tuple[int, int], asyncio.AbstractEventLoop] = {}
+
+    def get_or_create(self) -> tuple[asyncio.AbstractEventLoop, bool]:
+        """Return the loop to run one iteration in, and whether to close it once the iteration is over."""
+        key = (os.getpid(), threading.get_ident())
+        loop = self._loops.get(key)
+        if loop is not None:
+            if not loop.is_closed() and not loop.is_running():
+                return loop, False
+            if loop.is_running():
+                # Another live iteration of this same map step owns the loop: run this one in a loop of its own,
+                # and close it afterwards since nobody else can.
+                return asyncio.new_event_loop(), True
+            # Closed by whoever owned it: start over.
+            del self._loops[key]
+        loop = asyncio.new_event_loop()
+        self._loops[key] = loop
+        return loop, False
+
+    def __getstate__(self) -> dict:
+        # Event loops do not pickle, and would not survive a fork anyway: every process starts with its own.
+        return {"_loops": {}}
+
+    def __del__(self) -> None:
+        try:
+            for (pid, _), loop in list(self._loops.items()):
+                # A forked child inherits the parent's loops but must not close them.
+                if pid == os.getpid() and not loop.is_closed():
+                    loop.close()
+            self._loops.clear()
+        except Exception:
+            # "__del__" also runs during interpreter shutdown, where asyncio may no longer be usable.
+            pass
+
+
+def _shutdown_async_map_tasks(
+    loop: asyncio.AbstractEventLoop, tasks: list[asyncio.Task], *, close_loop: bool = False
+) -> None:
+    """Cancel the tasks still in flight from an async map, and close the event loop if it is not reused.
+
+    This must run whenever the iterator stops for any reason: an exception, a KeyboardInterrupt, or a simple
+    "break"/"return" in the consumer. The last case closes the generator with a GeneratorExit (a BaseException that
+    is neither an Exception nor a KeyboardInterrupt), and asyncio then logs one
+    "Task was destroyed but it is pending!" error per leftover task when they are garbage collected.
+    """
+    pending = [task for task in tasks if not task.done()]
+    # A finished task keeps its exception alive until someone retrieves it: asyncio logs one
+    # "Task exception was never retrieved" traceback per task once the task is garbage collected. Only the
+    # first failure reaches the consumer (it comes out of run_until_complete), so the others would bury it
+    # under one identical traceback per in-flight example. Retrieve them here and log them at debug level.
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.debug(f"Async map task failed: {error!r}", exc_info=error)
+    tasks.clear()
+    if pending:
+        logger.debug(f"Canceling {len(pending)} async tasks.")
+        for task in pending:
+            task.cancel(msg="End of async iteration")
+        # A canceled task only becomes done once the loop runs it again, and it keeps its resources (and the ones
+        # held by the sub-tasks it awaits) alive until then. "is_running" covers the case where the consumer
+        # abandoned the iterator from inside the loop itself: the tasks cannot be drained here, so leave the loop
+        # to whoever runs it.
+        if not loop.is_running():
+            try:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Tasks canceled.")
+    # Only a loop that no other iteration can pick up is closed here: it keeps its resources (epoll fd, threads)
+    # from leaking. The ones kept in the loop cache are reused by the next iteration and closed with the dataset.
+    if close_loop and not loop.is_running() and not loop.is_closed():
+        loop.close()
+
+
 class MappedExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -1451,6 +1541,8 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                 )
         # to enable graceful ends
         self._owned_loops_and_tasks: list[tuple[asyncio.AbstractEventLoop, list[asyncio.Task]]] = []
+        # event loops reused across the iterations of this async map step (see _AsyncMapLoopCache)
+        self._async_map_loops = _AsyncMapLoopCache()
 
     @property
     def iter_arrow(self):
@@ -1605,12 +1697,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
         tasks: list[asyncio.Task] = []
         if inspect.iscoroutinefunction(self.function):
             try:
+                # A caller that already runs a loop owns it: borrow it, and leave it running.
                 loop = asyncio.get_running_loop()
+                close_loop = False
             except RuntimeError:
-                loop = asyncio.new_event_loop()
-            self._owned_loops_and_tasks.append((loop, tasks))
+                loop, close_loop = self._async_map_loops.get_or_create()
+            owned_loop_and_tasks = (loop, tasks)
+            self._owned_loops_and_tasks.append(owned_loop_and_tasks)
         else:
             loop = None
+            owned_loop_and_tasks = None
 
         def iter_outputs():
             nonlocal tasks, loop
@@ -1683,16 +1779,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                     num_examples_to_skip -= 1
                     continue
                 yield key, transformed_example
-        except (Exception, KeyboardInterrupt):
-            if loop:
-                logger.debug(f"Canceling {len(tasks)} async tasks.")
-                for task in tasks:
-                    task.cancel(msg="KeyboardInterrupt")
-                try:
-                    loop.run_until_complete(asyncio.gather(*tasks))
-                except (asyncio.CancelledError, ValueError):
-                    logger.debug("Tasks canceled.")
-            raise
+        finally:
+            # "finally" and not "except (Exception, KeyboardInterrupt)": the generator also ends on a GeneratorExit
+            # when the consumer stops early ("break", "return", garbage collection), which must not leave tasks
+            # pending forever.
+            if loop is not None:
+                _shutdown_async_map_tasks(loop, tasks, close_loop=close_loop)
+                for i, entry in enumerate(self._owned_loops_and_tasks):
+                    if entry is owned_loop_and_tasks:
+                        del self._owned_loops_and_tasks[i]
+                        break
 
     def _iter_arrow(self, max_chunksize: Optional[int] = None) -> Iterator[tuple[Key, pa.Table]]:
         formatter: TableFormatter = get_formatter(self.formatting.format_type) if self.formatting else ArrowFormatter()
@@ -3730,6 +3826,7 @@ class IterableDataset(DatasetInfoMixin):
 
         If the function is asynchronous, then `map` will run your function in parallel, with up to one thousand simulatenous calls.
         It is recommended to use a `asyncio.Semaphore` in your function if you want to set a maximum number of operations that can run at the same time.
+        Each iteration runs the function in an event loop that the next iterations of the same `map` step reuse (within the same process and thread), so an `asyncio.Semaphore` or an `aiohttp.ClientSession` created outside of the function keeps working when you iterate the dataset again. Every process gets its own event loop though: with `num_workers>0` in a `DataLoader`, create those objects inside the function instead.
 
         Args:
             function (`Callable`, *optional*, defaults to `None`):
@@ -4070,7 +4167,8 @@ class IterableDataset(DatasetInfoMixin):
             ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size)
         if max_buffer_input_shards > 1:
             ex_iterable = InterleavedShardsExamplesIterable(ex_iterable, max_buffer_input_shards)
-        ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
+        if buffer_size > 1:
+            ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
         return IterableDataset(
             ex_iterable,
             info=self._info.copy(),
@@ -4175,6 +4273,11 @@ class IterableDataset(DatasetInfoMixin):
     def take(self, n: int) -> "IterableDataset":
         """
         Create a new [`IterableDataset`] with only the first `n` elements.
+
+        > [!WARNING]
+        > With a PyTorch `DataLoader` and `num_workers > 1`, the `n` elements are split evenly across the
+        > workers and each worker takes its share from its own shards. If the shards have very different
+        > lengths, a worker can run out of elements early and fewer than `n` elements are returned in total.
 
         Args:
             n (`int`):
