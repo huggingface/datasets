@@ -397,9 +397,8 @@ class FolderBasedBuilder(datasets.GeneratorBasedBuilder):
 
                 def set_feature(item, feature_path: _VisitPath):
                     if len(feature_path) == 2 and isinstance(feature_path[0], str) and feature_path[1] == 0:
-                        item[feature_path[0]] = item.pop("file_names", None) or item.pop(
-                            feature_path[0] + "_file_names", None
-                        )
+                        key = feature_path[0] + "_file_names"
+                        item[feature_path[0]] = item.pop(key if key in item else "file_names", None)
                     elif len(feature_path) == 1 and isinstance(feature_path[0], str):
                         item[feature_path[0]] = item.pop("file_name", None) or item.pop(
                             feature_path[0] + "_file_name", None
@@ -468,7 +467,7 @@ class FolderBasedBuilder(datasets.GeneratorBasedBuilder):
 def _nested_apply(item: Any, feature_path: _VisitPath, func: Callable[[Any, _VisitPath], Any]):
     # see _visit_with_path() to see how feature paths are constructed
     item = func(item, feature_path)
-    if feature_path:
+    if feature_path and item is not None:
         key = feature_path[0]
         if key == 0:
             for i in range(len(item)):
