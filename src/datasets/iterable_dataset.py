@@ -1845,9 +1845,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
             # we don't need to merge results for consistency with Dataset.map which merges iif both input and output are dicts
             # then remove the unwanted columns
             if self.remove_columns:
-                for column in self.remove_columns:
-                    if column in output_table.column_names:
-                        output_table = output_table.remove_column(output_table.column_names.index(column))
+                # Each request removes only the first remaining occurrence.
+                remaining = Counter(self.remove_columns)
+                keep = []
+                for index, name in enumerate(output_table.column_names):
+                    if remaining[name]:
+                        remaining[name] -= 1
+                    else:
+                        keep.append(index)
+                if len(keep) != output_table.num_columns:
+                    output_table = output_table.select(keep)
             # return output
             if max_chunksize is None:
                 current_idx += len(pa_table)

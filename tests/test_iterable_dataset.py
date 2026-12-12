@@ -4637,3 +4637,12 @@ def test_iterable_dataset_push_to_hub_more_shards_with_unpicklable_source(offlin
 def _gen_lines_from_handle(fh):
     for line in fh:
         yield {"id": int(line)}
+
+
+def test_arrow_columns_remove_first_occurrence():
+    source = ExamplesIterable(generate_examples_fn, {"n": 1})
+    output = pa.Table.from_arrays([[1], [2], [3]], names=["a", "b", "a"])
+    mapped = MappedExamplesIterable(source, lambda _: output, remove_columns=["missing", "a"])
+    _, result = next(mapped._iter_arrow())
+    assert result.column_names == ["b", "a"]
+    assert result.column(1).to_pylist() == [3]
