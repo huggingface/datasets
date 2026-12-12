@@ -1795,7 +1795,11 @@ class ConcatenationTable(Table):
         table = self.table.drop(columns, *args, **kwargs)
         blocks = []
         for tables in self.blocks:
-            blocks.append([t.drop([c for c in columns if c in t.column_names], *args, **kwargs) for t in tables])
+            row = []
+            for block in tables:
+                names = set(block.column_names)
+                row.append(block.drop([c for c in columns if c in names], *args, **kwargs))
+            blocks.append(row)
         return ConcatenationTable(table, blocks)
 
     def select(self, columns, *args, **kwargs):
@@ -1814,7 +1818,11 @@ class ConcatenationTable(Table):
         table = self.table.select(columns, *args, **kwargs)
         blocks = []
         for tables in self.blocks:
-            blocks.append([t.select([c for c in columns if c in t.column_names], *args, **kwargs) for t in tables])
+            row = []
+            for block in tables:
+                names = set(block.column_names)
+                row.append(block.select([c for c in columns if c in names], *args, **kwargs))
+            blocks.append(row)
         return ConcatenationTable(table, blocks)
 
 
