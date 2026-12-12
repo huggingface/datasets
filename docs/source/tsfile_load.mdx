@@ -9,7 +9,7 @@ This loader is provided as a separate guide because it does not follow the usual
 The loader depends on the [`tsfile`](https://pypi.org/project/tsfile/) Python package:
 
 ```bash
-pip install "tsfile>=2.3.0"
+pip install "tsfile>=2.5.0"
 ```
 
 ## Data model and output layout
@@ -34,7 +34,9 @@ time:       list<timestamp[unit, tz]>
 ...
 ```
 
-When the same device appears in multiple input files of a split, its per-file chunks are concatenated and sorted by timestamp before being emitted as a single row. Duplicate timestamps for the same device raise `ValueError`.
+When preparing a split without streaming and with one worker, the loader concatenates a device's
+chunks from multiple files and sorts them by timestamp before emitting the row. Duplicate timestamps
+for the same device in a merged row raise `ValueError`.
 
 ## Basic usage
 
@@ -53,6 +55,32 @@ Map files to splits explicitly:
 ...     data_files={"train": "train_data.tsfile", "test": "test_data.tsfile"},
 ... )
 ```
+
+## Streaming remote files
+
+Use `streaming=True` to read a TsFile through a seekable remote filesystem. For HTTP(S)
+URLs, install the HTTP filesystem dependencies and use a server that supports byte-range
+requests. Filesystem buffering can fetch an entire small file.
+
+```bash
+pip install "fsspec[http]"
+```
+
+Replace the example URL with the URL of your TsFile.
+
+```py
+>>> from datasets import load_dataset
+>>> dataset = load_dataset(
+...     "tsfile",
+...     data_files="https://example.com/data.tsfile",
+...     split="train",
+...     streaming=True,
+... )
+>>> row = next(iter(dataset))
+```
+
+Streaming treats each file as a separate shard and assembles one row per device in that file.
+A device present in several files can therefore appear in several rows.
 
 ## Example dataset on the Hub
 
@@ -155,7 +183,7 @@ By default, an unreadable or non-TsFile input raises an error. Set `on_bad_files
 
 Two parameters control memory usage:
 
-- `input_batch_size` (default `65_536`) — maximum number of rows fetched per Arrow batch from `TsFileReader.query_table`. Bounds peak memory while streaming a single device.
+- `input_batch_size` (default `65_536`) — maximum number of source records fetched per Arrow batch from `TsFileReader.query_table`.
 - `output_batch_size` (default `32`) — number of devices packed into each Arrow record batch yielded to the writer. Smaller values give more responsive progress reporting; larger values reduce per-batch overhead.
 
 ```py
@@ -167,6 +195,7 @@ Two parameters control memory usage:
 ... )
 ```
 
-Peak memory is bounded by the payload of a single device across the split, not by the size of the split as a whole.
+The loader assembles each device row before emitting it. Memory usage also depends on the completed
+rows in the output batch and any buffering by the remote filesystem.
 
 See [`~datasets.packaged_modules.tsfile.TsFileConfig`] for the full list of parameters.

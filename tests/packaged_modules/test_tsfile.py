@@ -10,12 +10,10 @@ import pyarrow as pa
 import pytest
 
 
-# `tsfile` requires pyarrow<20 for python<3.14, which conflicts with datasets'
-# pyarrow>=21.0.0. It is therefore only installed in the py3.14 CI. Skip this
-# whole module (at collection time) when tsfile is not importable.
+# Skip this module when the optional SDK is unavailable outside the full test environment.
 pytest.importorskip("tsfile")
 
-from tsfile import ColumnCategory, ColumnSchema, TableSchema, Tablet, TsFileWriter  # noqa: E402
+from tsfile import ColumnCategory, ColumnSchema, TableSchema, Tablet, TsFileReader, TsFileWriter  # noqa: E402
 from tsfile.constants import TSDataType  # noqa: E402
 
 from datasets import IterableDataset, load_dataset  # noqa: E402
@@ -606,8 +604,13 @@ def test_load_all_supported_types(all_types_tsfile_path):
     assert row["col_text"] == ["text_0", "text_1", "text_2"]
     assert row["col_string"] == ["str_0", "str_1", "str_2"]
     assert row["col_timestamp"][0] == datetime(2020, 9, 13, 12, 26, 40)
-    assert row["col_date"][0] == date(2024, 1, 1)
-    assert row["col_date"][2] == date(2024, 1, 3)
+    # TsFile 2.5.0's Arrow DATE conversion depends on the local timezone.
+    # Compare with the reader's values to check that the loader preserves them.
+    with (
+        TsFileReader(all_types_tsfile_path) as reader,
+        reader.query_table("alltypes", ["col_date"], batch_size=3) as result,
+    ):
+        assert row["col_date"] == result.read_arrow_batch().column("col_date").to_pylist()
     assert row["col_blob"][0] == b"blob0"
     assert row["col_blob"][2] == b"blob2"
 
