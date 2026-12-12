@@ -26,7 +26,14 @@ import pyarrow as pa
 
 from ..features import Features, LargeList, List
 from ..features.features import _ArrayXDExtensionType, _is_zero_copy_only, decode_nested_example, pandas_types_mapper
-from ..features.tensor import Tensor, contains_tensor, contains_tensor_type, tensor_to_backend
+from ..features.tensor import (
+    Tensor,
+    contains_tensor,
+    contains_tensor_type,
+    is_tensor_type,
+    tensor_array_to_numpy,
+    tensor_to_backend,
+)
 from ..table import Table
 from ..utils.py_utils import no_op_if_value_is_null
 
@@ -165,6 +172,10 @@ class NumpyArrowExtractor(BaseArrowExtractor[dict, np.ndarray, dict]):
         return {col: self._arrow_array_to_numpy(pa_table[col]) for col in pa_table.column_names}
 
     def _arrow_array_to_numpy(self, pa_array: pa.Array) -> np.ndarray:
+        if is_tensor_type(pa_array.type):
+            tensors = tensor_array_to_numpy(pa_array)
+            if tensors is not None:
+                return tensors
         if contains_tensor_type(pa_array.type):
             # Keep one storage value per row for the feature decoder, including
             # nulls and scalars. It restores shape and dtype before tensorization.
@@ -471,6 +482,9 @@ class TensorFormatter(Formatter[RowFormat, ColumnFormat, BatchFormat]):
 
     def tensorize_column(self, column, column_name):
         feature = self.features.get(column_name) if self.features else None
+        if isinstance(feature, Tensor) and isinstance(column, np.ndarray) and column.dtype != object:
+            # read from the Arrow buffers in one array by the extractor: convert it at once
+            return tensor_to_backend(column, self._tensor_backend, **self._tensor_kwargs)
         if contains_tensor(feature):
             return [self._tensorize_with_features(value, feature) for value in column]
         return self.recursive_tensorize(column)

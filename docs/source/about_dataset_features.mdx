@@ -60,17 +60,13 @@ The array type also allows the first dimension of the array to be dynamic. This 
 >>> features = Features({'a': Array3D(shape=(None, 5, 2), dtype='int32')})
 ```
 
-Use [`Tensor`] for arrays whose sizes can vary along any dimension. For example,
-`Tensor(shape=(None, None, 3), dtype="uint8")` accepts images with different heights
-and widths while requiring three channels. Every row has the same number of
-dimensions. Use `Tensor(ndim=3)` (equivalent to `Tensor(shape=(None, None, None))`)
-when all three sizes may vary. Omitting both `shape` and `ndim` raises a
-`ValueError`.
-
-Values are decoded as NumPy arrays. Fully specified shapes use Arrow's canonical
-fixed shape tensor extension. Dynamic shapes use the canonical variable shape
-tensor extension, storing flattened data and a fixed-size shape list of length
-`ndim` per row. [`Array2D`] through [`Array5D`] remain available.
+Use [`Tensor`] for arrays that have the same shape in every row, for example
+`Tensor(shape=(64, 64, 3), dtype="uint8")` for 64x64 RGB images. Tensors use Arrow's
+canonical fixed shape tensor extension type, and the NumPy and pandas formats read a
+column without null rows directly from the Arrow buffers. Every dimension must be a positive integer:
+variable dimensions are not supported yet, since PyArrow doesn't provide the
+variable shape tensor extension type in Python. [`Array2D`] through [`Array5D`]
+remain available, including for a dynamic first dimension.
 
 Tensor formatting preserves the feature dtype, including booleans, unsigned
 64-bit integers and floating-point precision, unless an explicit format dtype is
@@ -82,8 +78,8 @@ These rules also apply to tensors nested in lists or dictionaries, and null
 rows remain `None`. Boolean encoding accepts only boolean values and numeric
 values exactly equal to 0 or 1.
 
-The Parquet reader of Arrow 24 and 25 cannot restore null fixed-size lists or fixed tensors
-with zero elements. For affected columns, Datasets writes plain list/struct
+The Parquet reader of Arrow 24 and 25 cannot restore null fixed-size lists. For
+tensor columns with null rows, Datasets writes plain list
 storage and saves the canonical Arrow schema as base64-encoded IPC schema bytes
 in the file metadata key `huggingface:tensor_schema`. Datasets restores the tensor
 features when loading these files. Streaming Parquet writers use this fallback

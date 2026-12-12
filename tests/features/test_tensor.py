@@ -11,7 +11,18 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from datasets import Array2D, Array3D, Dataset, Features, List, Tensor, Value, config, load_from_disk
+from datasets import (
+    Array2D,
+    Array3D,
+    Dataset,
+    Features,
+    List,
+    Tensor,
+    Value,
+    concatenate_datasets,
+    config,
+    load_from_disk,
+)
 
 from ..utils import require_jax, require_polars, require_tf, require_torch
 
@@ -28,7 +39,7 @@ def _jax_enable_x64(enabled):
         jax.config.update("jax_enable_x64", previous)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (2, None), (None, None), ()])
+@pytest.mark.parametrize("shape", [(2, 3), ()])
 def test_tensor_features_round_trip(shape):
     feature = Tensor(shape, "int32")
     features = Features({"x": feature})
@@ -39,26 +50,16 @@ def test_tensor_features_round_trip(shape):
     assert Features({"nested": {"x": feature}}).flatten() == Features({"nested.x": feature})
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3), ()])
 def test_tensor_arrow_storage(shape):
-    feature = Tensor(shape)
-    arrow_type = feature()
-    if shape == (2, 3):
-        assert arrow_type == pa.fixed_shape_tensor(pa.float32(), (2, 3))
-    else:
-        assert arrow_type.extension_name == "arrow.variable_shape_tensor"
-        assert arrow_type.storage_type == pa.struct(
-            [("data", pa.list_(pa.float32())), ("shape", pa.list_(pa.int32(), len(shape)))]
-        )
-        metadata = json.loads(arrow_type.__arrow_ext_serialize__())
-        assert metadata == ({"uniform_shape": [None, 3]} if shape == (None, 3) else {})
-        assert (
-            pa.ipc.read_schema(pa.BufferReader(pa.schema([("x", arrow_type)]).serialize())).field("x").type
-            == arrow_type
-        )
+    arrow_type = Tensor(shape)()
+    assert arrow_type == pa.fixed_shape_tensor(pa.float32(), shape)
+    assert (
+        pa.ipc.read_schema(pa.BufferReader(pa.schema([("x", arrow_type)]).serialize())).field("x").type == arrow_type
+    )
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("dtype", ["bool", "int8", "uint8", "int64", "uint64", "float16", "float32", "float64"])
 def test_tensor_encode_decode(shape, dtype):
     feature = Tensor(shape, dtype)
@@ -70,7 +71,7 @@ def test_tensor_encode_decode(shape, dtype):
         np.testing.assert_array_equal(decoded, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("representation", ["nested_lists", "row_arrays", "ndarray", "mixed_rows"])
 @pytest.mark.parametrize(
     "dtype,values",
@@ -104,12 +105,18 @@ def test_tensor_encode_input_representations(shape, representation, dtype, value
 @pytest.mark.parametrize("dtype", ["string", "object", "complex64", "datetime64[ns]", "not_a_dtype"])
 def test_tensor_invalid_dtype(dtype):
     with pytest.raises(ValueError, match="dtype"):
-        Tensor((None,), dtype=dtype)
+        Tensor((1,), dtype=dtype)
 
 
-@pytest.mark.parametrize("shape", [(-1, 3), (1.5, 3), (True, 3), "bad", 2])
+@pytest.mark.parametrize("shape", [(-1, 3), (0, 3), (2, 0), (1.5, 3), (True, 3), "bad", 2])
 def test_tensor_invalid_shape(shape):
     with pytest.raises(ValueError, match="shape"):
+        Tensor(shape)
+
+
+@pytest.mark.parametrize("shape", [(None,), (None, 3), (2, None)])
+def test_tensor_rejects_variable_dimensions(shape):
+    with pytest.raises(ValueError, match="variable dimensions"):
         Tensor(shape)
 
 
@@ -117,9 +124,8 @@ def test_tensor_invalid_shape(shape):
     "shape,value",
     [
         ((2, 3), [[1, 2], [3, 4]]),
-        ((None, 3), [1, 2, 3]),
-        ((None, 3), [[[1, 2, 3]]]),
-        ((None, 3), [[1, 2]]),
+        ((2, 3), np.ones((2, 3, 1))),
+        ((), [1]),
     ],
 )
 def test_tensor_rejects_wrong_shape(shape, value):
@@ -140,19 +146,14 @@ def test_tensor_rejects_wrong_shape(shape, value):
 )
 def test_tensor_rejects_invalid_values(dtype, value):
     with pytest.raises(ValueError, match="Tensor|dtype"):
-        Tensor((None,), dtype=dtype).encode_example(value)
+        Tensor((len(value),), dtype=dtype).encode_example(value)
 
 
 @pytest.mark.parametrize(
     "shape,values",
     [
         ((2, 3), [np.arange(6).reshape(2, 3), None, np.ones((2, 3))]),
-        ((None, 3), [None, np.ones((2, 3)), np.ones((4, 3))]),
-        ((2, None), [np.ones((2, 3)), np.ones((2, 4)), None]),
-        ((None, None, 3), [np.ones((1, 2, 3)), np.ones((2, 1, 3)), None]),
-        ((None, None, None), [np.empty((0, 3, 2)), np.empty((2, 0, 4)), None]),
         ((), [np.array(7), None]),
-        ((0, 3), [np.empty((0, 3)), None]),
     ],
 )
 def test_tensor_dataset_and_batch(shape, values):
@@ -175,10 +176,10 @@ def test_tensor_dataset_and_batch(shape, values):
 
 def test_tensor_fixed_rank_validates_every_row():
     with pytest.raises(ValueError, match="shape"):
-        Dataset.from_dict({"x": [np.ones((2, 3)), np.ones((2, 3, 1))]}, features=Features({"x": Tensor((None, 3))}))
+        Dataset.from_dict({"x": [np.ones((2, 3)), np.ones((2, 3, 1))]}, features=Features({"x": Tensor((2, 3))}))
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_nulls_and_empty_dataset(shape):
     features = Features({"x": Tensor(shape)})
     assert Tensor(shape).encode_example(None) is None
@@ -189,7 +190,7 @@ def test_tensor_nulls_and_empty_dataset(shape):
         assert dataset.with_format("numpy")[:]["x"].tolist() == values
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_disk_and_parquet_round_trip(shape, tmp_path):
     feature = Tensor(shape, "int64")
     values = [np.full((2, 3), 2**53 + 1, dtype=np.int64), None, np.ones((2, 3), dtype=np.int64)]
@@ -212,7 +213,7 @@ def test_tensor_disk_and_parquet_round_trip(shape, tmp_path):
                 np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("nesting", ["struct", "list", "large_list", "fixed_size_list"])
 @pytest.mark.parametrize("operation", ["array", "table", "disk", "hub_preparation"])
 def test_tensor_embed_with_image_sibling(shape, nesting, operation, image_file, tmp_path):
@@ -283,18 +284,7 @@ def test_tensor_embed_with_image_sibling(shape, nesting, operation, image_file, 
     np.testing.assert_array_equal(actual["t"], expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
-def test_tensor_embed_storage_is_noop(shape):
-    from datasets.table import embed_array_storage
-
-    feature = Tensor(shape)
-    dataset = Dataset.from_dict({"x": [None, np.ones((2, 3))]}, features=Features({"x": feature}))
-    array = dataset.data.table["x"].chunk(0)
-    assert feature.embed_storage(array) is array
-    assert embed_array_storage(array, feature) is array
-
-
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("ragged", [False, True])
 def test_tensor_numpy_and_pandas(shape, ragged):
     if shape == (2, 3) and ragged:
@@ -336,34 +326,26 @@ def test_tensor_jax_format():
 
 
 def _check_native_format(format_name, tensor_type):
-    for shape in [(2, 3), (None, 3), (None, None)]:
-        values = [np.ones((2, 3)), np.ones((2, 3))]
-        dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor(shape)})).with_format(format_name)
-        assert isinstance(dataset[0]["x"], tensor_type)
-        assert tuple(dataset[:]["x"].shape) == (2, 2, 3)
-        np.testing.assert_array_equal(np.asarray(dataset[0]["x"]), values[0])
-        if shape != (2, 3):
-            values[1] = np.ones((4, 3))
-            dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor(shape)})).with_format(
-                format_name
-            )
-            for actual, expected in zip(dataset[:]["x"], values):
-                np.testing.assert_array_equal(np.asarray(actual), expected)
+    values = [np.ones((2, 3)), np.zeros((2, 3))]
+    dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor((2, 3))})).with_format(format_name)
+    assert isinstance(dataset[0]["x"], tensor_type)
+    assert tuple(dataset[:]["x"].shape) == (2, 2, 3)
+    np.testing.assert_array_equal(np.asarray(dataset[0]["x"]), values[0])
+    np.testing.assert_array_equal(np.asarray(dataset[:]["x"]), np.stack(values))
 
 
 @require_polars
 def test_tensor_polars_format():
     import polars as pl
 
-    for shape in [(2, 3), (None, 3), (None, None)]:
-        values = [np.ones((2, 3)), None]
-        dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor(shape)}))
-        for frame in [dataset.with_format("polars")[:], dataset.with_format("polars")[0]]:
-            assert isinstance(frame, pl.DataFrame)
-            np.testing.assert_array_equal(frame["x"][0], values[0])
+    values = [np.ones((2, 3)), None]
+    dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor((2, 3))}))
+    for frame in [dataset.with_format("polars")[:], dataset.with_format("polars")[0]]:
+        assert isinstance(frame, pl.DataFrame)
+        np.testing.assert_array_equal(frame["x"][0], values[0])
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_nested_lists(shape):
     features = Features({"x": List(Tensor(shape))})
     values = [[np.ones((2, 3)), None, np.zeros((2, 3))]]
@@ -372,11 +354,9 @@ def test_tensor_nested_lists(shape):
     np.testing.assert_array_equal(dataset[0]["x"][0], values[0][0])
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None,), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_map_and_cast(shape):
-    value = np.arange(3 if shape == (None,) else 6, dtype=np.int32)
-    if shape != (None,):
-        value = value.reshape(2, 3)
+    value = np.arange(6, dtype=np.int32).reshape(shape)
     dataset = Dataset.from_dict({"x": [value, None]}, features=Features({"x": Tensor(shape, "int32")}))
     mapped = dataset.map(lambda row: {"x": row["x"] + 1} if row["x"] is not None else row)
     assert mapped.features == dataset.features
@@ -386,7 +366,7 @@ def test_tensor_map_and_cast(shape):
     np.testing.assert_array_equal(casted[0]["x"], value)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_pandas_nulls_and_precision(shape):
     value = np.full((2, 3), 2**53 + 1, dtype=np.int64)
     dataset = Dataset.from_dict({"x": [None, value]}, features=Features({"x": Tensor(shape, "int64")}))
@@ -399,7 +379,7 @@ def test_tensor_pandas_nulls_and_precision(shape):
             np.testing.assert_array_equal(actual, value)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_parquet_writer_and_nested_round_trip(shape, tmp_path):
     from datasets.arrow_writer import ParquetWriter
 
@@ -417,9 +397,9 @@ def test_tensor_parquet_writer_and_nested_round_trip(shape, tmp_path):
     np.testing.assert_array_equal(restored[0]["nested"]["x"][0], values["nested"][0]["x"][0])
 
 
-@pytest.mark.parametrize("shape", [(), (0, 3), (None, 3), (None, None)])
-def test_tensor_empty_and_scalar_persistence(shape, tmp_path):
-    value = np.array(7, dtype=np.int32) if shape == () else np.empty((0, 3), dtype=np.int32)
+@pytest.mark.parametrize("shape", [()])
+def test_tensor_scalar_persistence(shape, tmp_path):
+    value = np.array(7, dtype=np.int32)
     dataset = Dataset.from_dict({"x": [None, value]}, features=Features({"x": Tensor(shape, "int32")}))
     path = str(tmp_path / "edge.parquet")
     dataset.to_parquet(path)
@@ -430,7 +410,7 @@ def test_tensor_empty_and_scalar_persistence(shape, tmp_path):
     assert restored[1]["x"].dtype == value.dtype
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_deeply_nested(shape):
     value = np.ones((2, 3), dtype=np.float32)
     features = Features({"x": List(List(Tensor(shape)))})
@@ -442,69 +422,11 @@ def test_tensor_deeply_nested(shape):
 def test_tensor_cast_preserves_source_shape():
     value = np.arange(6, dtype=np.int32).reshape(2, 3)
     dataset = Dataset.from_dict({"x": [value, None]}, features=Features({"x": Tensor((2, 3), "int32")}))
-    for shape in [(None, 3), (None, None), (2, 3)]:
-        casted = dataset.cast_column("x", Tensor(shape, "float64"))
-        assert casted[0]["x"].shape == (2, 3)
-        np.testing.assert_array_equal(casted[0]["x"], value)
-        assert casted[1]["x"] is None
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        {"data": [1.5], "shape": [1]},
-        {"data": [1], "shape": [-1]},
-        {"data": [1], "shape": None},
-        {"data": [1], "shape": [True]},
-    ],
-)
-def test_tensor_validates_encoded_storage(value):
-    with pytest.raises(ValueError):
-        Tensor((None,), dtype="int32").encode_example(value)
-
-
-@pytest.mark.parametrize(
-    "metadata", [b"{}", b'{"uniform_shape":[null,3]}', b'{"permutation":[1,0],"dim_names":["x","y"]}']
-)
-def test_tensor_registration_preserves_canonical_schema_reading(metadata):
-    from datasets.features.tensor import normalize_tensor_type
-
-    storage = pa.struct([("data", pa.list_(pa.float32())), ("shape", pa.list_(pa.int32(), 2))])
-    schema = pa.schema(
-        [
-            pa.field(
-                "x",
-                storage,
-                metadata={
-                    b"ARROW:extension:name": b"arrow.variable_shape_tensor",
-                    b"ARROW:extension:metadata": metadata,
-                },
-            )
-        ]
-    )
-    restored = pa.ipc.read_schema(pa.BufferReader(schema.serialize()))
-    assert restored.field("x").type.storage_type == storage
-    assert json.loads(normalize_tensor_type(restored.field("x").type).__arrow_ext_serialize__()) == json.loads(
-        metadata
-    )
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        {"data": [1.0], "shape": [1]},
-        {"data": [1.0], "shape": [-1]},
-        {"data": [1.0], "shape": None},
-        {"data": None, "shape": [1, 3]},
-        {"data": [1.0], "shape": [1, 3]},
-    ],
-)
-def test_tensor_cast_validates_storage(value):
-    from datasets.table import cast_array_to_feature
-
-    raw = pa.array([value], type=pa.struct([("data", pa.list_(pa.float32())), ("shape", pa.list_(pa.int32()))]))
-    with pytest.raises(ValueError):
-        cast_array_to_feature(raw, Tensor((None, 3)))
+    casted = dataset.cast_column("x", Tensor((2, 3), "float64"))
+    assert casted[0]["x"].shape == (2, 3)
+    assert casted[0]["x"].dtype == np.float64
+    np.testing.assert_array_equal(casted[0]["x"], value)
+    assert casted[1]["x"] is None
 
 
 @pytest.mark.parametrize("shape", [()])
@@ -535,54 +457,11 @@ def test_tensor_parquet_uint64(tmp_path):
     np.testing.assert_array_equal(restored[0]["nested"][0], value)
 
 
-def test_tensor_nested_map_with_dynamic_shapes():
-    values = [np.ones((2, 3), dtype=np.float32), np.ones((4, 2), dtype=np.float32)]
-    dataset = Dataset.from_dict({"x": [values]}, features=Features({"x": List(Tensor((None, None)))}))
-    mapped = dataset.map(lambda row: {"x": row["x"]})
-    assert mapped.features == dataset.features
-    for actual, expected in zip(mapped[0]["x"], values):
-        np.testing.assert_array_equal(actual, expected)
-
-
-def test_tensor_requires_ndim():
-    with pytest.raises(ValueError, match="shape.*None.*ndim"):
-        Tensor(shape=None)
-
-
-@pytest.mark.parametrize("ndim", [0, 1, 2, 3])
-def test_tensor_explicit_ndim(ndim):
-    feature = Tensor(ndim=ndim)
-    assert feature.shape == (None,) * ndim
-    assert feature.ndim == ndim
-    features = Features({"x": feature})
-    assert Features.from_dict(json.loads(json.dumps(features.to_dict()))) == features
-    assert Features.from_arrow_schema(features.arrow_schema.remove_metadata()) == features
-    value = np.ones((2,) * ndim, dtype=np.float32)
-    np.testing.assert_array_equal(feature.decode_example(feature.encode_example(value)), value)
-    with pytest.raises(ValueError, match="shape"):
-        feature.encode_example(np.ones((2,) * (ndim + 1)))
-
-
-@pytest.mark.parametrize("ndim", [-1, 1.5, True, "2", 2**31])
-def test_tensor_invalid_ndim(ndim):
-    with pytest.raises(ValueError, match="ndim"):
-        Tensor(ndim=ndim)
-
-
-def test_tensor_ndim_matches_shape():
-    assert Tensor((None, None, 3)).ndim == 3
-    assert Tensor((None, 3), ndim=2) == Tensor((None, 3))
-    with pytest.raises(ValueError, match="ndim"):
-        Tensor((None, None, 3), ndim=2)
-
-
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("file_format", ["ipc", "parquet"])
 @pytest.mark.parametrize("with_null", [False, True])
 def test_tensor_plain_arrow_interop(shape, file_format, with_null, tmp_path):
     values = [np.arange(6, dtype=np.int32).reshape(2, 3)]
-    if shape != (2, 3):
-        values.append(np.arange(12, dtype=np.int32).reshape(4, 3))
     if with_null:
         values.insert(1, None)
     dataset = Dataset.from_dict({"x": values}, features=Features({"x": Tensor(shape, "int32")}))
@@ -592,7 +471,6 @@ def test_tensor_plain_arrow_interop(shape, file_format, with_null, tmp_path):
             writer.write_table(dataset.data.table)
     else:
         dataset.to_parquet(str(path), batch_size=1)
-    extension_name = "arrow.fixed_shape_tensor" if shape == (2, 3) else "arrow.variable_shape_tensor"
     # -S excludes site customizations; PYTHONPATH exposes PyArrow's directory,
     # which may also contain Datasets. The child must never import Datasets.
     reader = """
@@ -602,7 +480,7 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 assert "datasets" not in sys.modules
-path, file_format, extension_name, expected_json = sys.argv[1:]
+path, file_format, expected_json = sys.argv[1:]
 table = pa.ipc.open_file(path).read_all() if file_format == "ipc" else pq.read_table(path)
 tensor_type = table.column("x").type
 fallback = b"huggingface:tensor_schema" in (table.schema.metadata or {})
@@ -612,26 +490,15 @@ if fallback:
     tensor_type = schema.field("x").type
 assert isinstance(tensor_type, pa.BaseExtensionType), tensor_type
 assert not isinstance(tensor_type, pa.ExtensionType), tensor_type
-assert tensor_type.extension_name == extension_name, tensor_type
-values = table.column("x").to_pylist()
-expected = json.loads(expected_json)
-if extension_name == "arrow.variable_shape_tensor":
-    assert pa.types.is_fixed_size_list(tensor_type.storage_type.field("shape").type)
-    assert tensor_type.storage_type.field("shape").type.list_size == 2
-    assert values == expected
-else:
-    assert isinstance(tensor_type, pa.FixedShapeTensorType)
-    assert list(tensor_type.shape) == [2, 3]
-    assert values == [value["data"] if value is not None else None for value in expected]
+assert isinstance(tensor_type, pa.FixedShapeTensorType), tensor_type
+assert list(tensor_type.shape) == [2, 3]
+assert table.column("x").to_pylist() == json.loads(expected_json)
 assert "datasets" not in sys.modules
 print(f"{file_format}: {tensor_type}; rows={table.num_rows}; storage_fallback={fallback}; datasets_imported=False")
 """
-    expected = [
-        {"data": value.reshape(-1).tolist(), "shape": list(value.shape)} if value is not None else None
-        for value in values
-    ]
+    expected = [value.reshape(-1).tolist() if value is not None else None for value in values]
     result = subprocess.run(
-        [sys.executable, "-S", "-c", reader, str(path), file_format, extension_name, json.dumps(expected)],
+        [sys.executable, "-S", "-c", reader, str(path), file_format, json.dumps(expected)],
         env={**os.environ, "PYTHONPATH": str(Path(pa.__file__).parent.parent)},
         cwd=tmp_path,
         capture_output=True,
@@ -642,17 +509,17 @@ print(f"{file_format}: {tensor_type}; rows={table.num_rows}; storage_fallback={f
     print(result.stdout, end="")
 
 
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 def test_tensor_uint64_mixed_magnitudes(shape):
     feature = Tensor(shape, "uint64")
     expected = np.array([0, 2**63 + 1], dtype=np.uint64)
-    for value in [expected, expected.tolist(), {"data": expected.tolist(), "shape": [2]}]:
+    for value in [expected, expected.tolist()]:
         np.testing.assert_array_equal(feature.decode_example(feature.encode_example(value)), expected)
     dataset = Dataset.from_dict({"x": [expected, None]}, features=Features({"x": feature}))
     np.testing.assert_array_equal(dataset[0]["x"], expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_parquet_fixed_length_outer_list(shape, tmp_path):
     value = [np.ones((2, 3), dtype=np.float32)] * 2
     features = Features({"x": List(Tensor(shape), length=2)})
@@ -671,7 +538,7 @@ def test_tensor_parquet_fixed_length_outer_list(shape, tmp_path):
         np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_cast_nullable_list_to_fixed_length(shape):
     features = Features({"x": List(Tensor(shape))})
     value = np.ones((2, 3), dtype=np.float32)
@@ -684,52 +551,19 @@ def test_tensor_cast_nullable_list_to_fixed_length(shape):
         np.testing.assert_array_equal(actual, value)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"uniform_shape": (None, 4)},
-        {"permutation": [1, 0]},
-        {"dim_names": ["row", "column"]},
-        {"value_type": pa.int32()},
-        {"uniform_shape": (None, 3, None), "ndim": 3},
-    ],
-)
-def test_tensor_variable_equality_parameters(kwargs):
-    from datasets.features.tensor import VariableShapeTensorType
-
-    original = Tensor((None, 3))()
-    different = VariableShapeTensorType(**{"value_type": pa.float32(), "uniform_shape": (None, 3), **kwargs})
-    assert original != different
-    assert not original.equals(different)
-    assert pa.schema([("x", original)]) != pa.schema([("x", different)])
-
-
-def test_tensor_cast_rejects_incompatible_uniform_shape():
-    dataset = Dataset.from_dict({"x": [np.ones((2, 3))]}, features=Features({"x": Tensor((None, 3))}))
-    with pytest.raises(ValueError, match="shape"):
-        dataset.cast_column("x", Tensor((None, 4)))
-
-
-@pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("metadata", [{"permutation": [1, 0]}, {"dim_names": ["row", "column"]}])
-def test_tensor_cast_rejects_unsupported_metadata(fixed, metadata):
-    from datasets.features.tensor import VariableShapeTensorType
+def test_tensor_cast_rejects_unsupported_metadata(metadata):
     from datasets.table import cast_array_to_feature
 
-    feature = Tensor((2, 3) if fixed else (None, 3))
-    arrow_type = (
-        pa.fixed_shape_tensor(pa.float32(), (2, 3), **metadata)
-        if fixed
-        else VariableShapeTensorType(pa.float32(), (None, 3), **metadata)
-    )
-    values = [[0, 1, 2, 3, 4, 5]] if fixed else [{"data": [0, 1, 2, 3, 4, 5], "shape": [2, 3]}]
-    array = pa.ExtensionArray.from_storage(arrow_type, pa.array(values, type=arrow_type.storage_type))
+    feature = Tensor((2, 3))
+    arrow_type = pa.fixed_shape_tensor(pa.float32(), (2, 3), **metadata)
+    array = pa.ExtensionArray.from_storage(arrow_type, pa.array([[0, 1, 2, 3, 4, 5]], type=arrow_type.storage_type))
     with pytest.raises(ValueError, match="permut|dimension names"):
         cast_array_to_feature(array, feature)
 
 
 @pytest.mark.parametrize("dtype,large", [("int64", 2**53 + 1), ("uint64", 2**63 + 1)])
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 @pytest.mark.parametrize("batched", [False, True])
 def test_tensor_map_python_integer_precision(dtype, large, shape, batched):
     features = Features({"x": Tensor(shape, dtype)})
@@ -740,7 +574,7 @@ def test_tensor_map_python_integer_precision(dtype, large, shape, batched):
 
 
 @pytest.mark.parametrize("dtype,large", [("int64", 2**53 + 1), ("uint64", 2**63 + 1)])
-@pytest.mark.parametrize("shape", [(1,), (None,)])
+@pytest.mark.parametrize("shape", [(1,)])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("format_name", ["numpy", "torch", "pandas", "to_pandas"])
 def test_tensor_nullable_integer_formats(dtype, large, shape, nested, format_name):
@@ -766,7 +600,7 @@ def test_tensor_nullable_integer_formats(dtype, large, shape, nested, format_nam
             assert row.tolist() == [large]
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("depth", [1, 2])
 def test_tensor_null_struct_parent(shape, depth):
     feature = Tensor(shape)
@@ -781,7 +615,7 @@ def test_tensor_null_struct_parent(shape, depth):
         assert dataset.map(lambda row: row, features=features)[0]["x"] is None
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("batched", [False, True])
 def test_tensor_map_infers_replacement_type(shape, batched):
     from datasets import Value
@@ -808,28 +642,20 @@ def test_tensor_map_rejects_flat_value_for_higher_rank(batched):
             features=features,
             batched=batched,
         )
-    storage = {"data": [0, 1, 2, 3, 4, 5], "shape": [2, 3]}
-    mapped = dataset.map(lambda _: {"x": [storage] if batched else storage}, features=features, batched=batched)
-    assert mapped[0]["x"].tolist() == [[0, 1, 2], [3, 4, 5]]
 
 
-@pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("layout", [{}, {"permutation": [0, 1]}, {"permutation": [1, 0]}, {"dim_names": ["r", "c"]}])
-def test_tensor_schema_created_before_datasets_import(fixed, layout, tmp_path):
+def test_tensor_schema_created_before_datasets_import(layout, tmp_path):
     reader = """
 import json
 import sys
 import pyarrow as pa
 assert "datasets" not in sys.modules
-fixed = sys.argv[1] == "True"
-layout = json.loads(sys.argv[2])
-metadata = {"shape": [2, 3]} if fixed else {"uniform_shape": [None, 3]}
-metadata.update(layout)
-storage = pa.list_(pa.int64(), 6) if fixed else pa.struct(
-    [("data", pa.list_(pa.int64())), ("shape", pa.list_(pa.int32(), 2))]
-)
+layout = json.loads(sys.argv[1])
+metadata = {"shape": [2, 3], **layout}
+storage = pa.list_(pa.int64(), 6)
 schema = pa.schema([pa.field("x", storage, metadata={
-    b"ARROW:extension:name": b"arrow.fixed_shape_tensor" if fixed else b"arrow.variable_shape_tensor",
+    b"ARROW:extension:name": b"arrow.fixed_shape_tensor",
     b"ARROW:extension:metadata": json.dumps(metadata).encode(),
 })])
 schema = pa.ipc.read_schema(pa.BufferReader(schema.serialize()))
@@ -845,14 +671,14 @@ if layout.get("dim_names") or layout.get("permutation") == [1, 0]:
         raise AssertionError("Unsupported tensor layout was silently discarded")
     sys.exit(0)
 features = Features.from_arrow_schema(schema)
-assert features == Features({"x": Tensor((2, 3) if fixed else (None, 3), "int64")})
-values = [[9007199254740993] * 6] if fixed else [{"data": [9007199254740993] * 6, "shape": [2, 3]}]
+assert features == Features({"x": Tensor((2, 3), "int64")})
+values = [[9007199254740993] * 6]
 array = pa.ExtensionArray.from_storage(schema.field("x").type, pa.array(values, type=storage))
 dataset = Dataset(pa.Table.from_arrays([array], schema=schema))
 assert dataset[0]["x"].tolist() == [[9007199254740993] * 3] * 2
 """
     result = subprocess.run(
-        [sys.executable, "-c", reader, str(fixed), json.dumps(layout)],
+        [sys.executable, "-c", reader, json.dumps(layout)],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -885,7 +711,7 @@ def _nest_tensor(feature, value, nesting):
 @pytest.mark.parametrize(
     "dtype,values", [("bool", [True, False]), ("uint64", [0, 2**63 + 1]), ("float64", [0.5, 1.5])]
 )
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 @pytest.mark.parametrize("nesting", ["top", "list", "struct", "list_struct"])
 def test_tensor_format_preserves_dtype_and_nulls(format_name, dtype, values, shape, nesting):
     expected = np.asarray(values, dtype=dtype)
@@ -937,7 +763,7 @@ def test_tensor_format_preserves_dtype_and_nulls(format_name, dtype, values, sha
 
 
 @require_polars
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("nesting", ["list", "struct", "list_struct"])
 def test_tensor_polars_nested_arrays(shape, nesting):
     expected = np.arange(6, dtype=np.float32).reshape(2, 3)
@@ -959,17 +785,15 @@ def test_tensor_polars_nested_arrays(shape, nesting):
 
 
 @pytest.mark.parametrize("value", [[0, 1, 2], [0.5], [float("nan")], [-1], [float("inf")]])
-@pytest.mark.parametrize("representation", ["list", "array", "storage"])
+@pytest.mark.parametrize("representation", ["list", "array"])
 def test_tensor_bool_rejects_lossy_values(value, representation):
     if representation == "array":
         value = np.asarray(value)
-    elif representation == "storage":
-        value = {"data": value, "shape": [len(value)]}
     with pytest.raises(ValueError, match="bool"):
-        Tensor((None,), "bool").encode_example(value)
+        Tensor((len(value),), "bool").encode_example(value)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("nesting", ["list", "struct", "list_struct"])
 @pytest.mark.parametrize("batched", [False, True])
 def test_tensor_nested_map_infers_scalar_replacement(shape, nesting, batched):
@@ -1044,7 +868,7 @@ def test_tensor_map_preserves_added_sibling(batched):
 
 
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 def test_tensor_map_preserves_json_sibling(batched, shape):
     from datasets import Json
 
@@ -1056,7 +880,7 @@ def test_tensor_map_preserves_json_sibling(batched, shape):
     np.testing.assert_array_equal(mapped[0]["x"]["t"], [1, 2])
 
 
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 @pytest.mark.parametrize("json_value", [{"a": 1}, [1, "two"], "text", None])
 def test_tensor_pandas_decodes_json_sibling_once(shape, json_value):
     from datasets import Json
@@ -1072,7 +896,7 @@ def test_tensor_pandas_decodes_json_sibling_once(shape, json_value):
     assert formatted[1]["x"].iloc[0] is None
 
 
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 def test_tensor_large_list_construction_and_map(shape):
     from datasets import LargeList
 
@@ -1087,7 +911,7 @@ def test_tensor_large_list_construction_and_map(shape):
 
 @require_torch
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("shape", [(2,), (None,)])
+@pytest.mark.parametrize("shape", [(2,)])
 @pytest.mark.parametrize("nested", [False, True])
 def test_tensor_map_detaches_torch_gradients(batched, shape, nested):
     import torch
@@ -1108,120 +932,7 @@ def test_tensor_map_detaches_torch_gradients(batched, shape, nested):
     assert mapped.features == dataset.features
 
 
-@pytest.mark.parametrize("fixed", [False, True])
-@pytest.mark.parametrize("strict_equality", [False, True])
-def test_tensor_external_canonical_registration(fixed, strict_equality, tmp_path):
-    # A different implementation must retain its registration and interoperate
-    # without Arrow attempting an extension-to-extension cast.
-    script = """
-import json
-import sys
-
-import numpy as np
-import pyarrow as pa
-
-assert "datasets" not in sys.modules
-fixed = sys.argv[1] == "True"
-name = "arrow.fixed_shape_tensor" if fixed else "arrow.variable_shape_tensor"
-
-class ExternalTensorType(pa.ExtensionType):
-    def __init__(self, storage_type, serialized):
-        self.serialized = serialized
-        super().__init__(storage_type, name)
-
-    def __arrow_ext_serialize__(self):
-        return self.serialized
-
-    @classmethod
-    def __arrow_ext_deserialize__(cls, storage_type, serialized):
-        return cls(storage_type, serialized)
-
-    def __eq__(self, other):
-        return (
-            isinstance(other, ExternalTensorType)
-            and self.storage_type == other.storage_type
-            and json.loads(self.serialized) == json.loads(other.serialized)
-        )
-
-if sys.argv[2] == "False":
-    del ExternalTensorType.__eq__
-
-storage_type = pa.list_(pa.int32(), 6) if fixed else pa.struct([
-    ("data", pa.list_(pa.int32())), ("shape", pa.list_(pa.int32(), 2))
-])
-metadata = {"shape": [2, 3]} if fixed else {"uniform_shape": [None, 3]}
-external = ExternalTensorType(storage_type, json.dumps(metadata).encode())
-try:
-    pa.unregister_extension_type(name)
-except pa.ArrowKeyError:
-    pass
-pa.register_extension_type(external)
-
-from datasets import Dataset, Features, List, Tensor
-from datasets.features.tensor import normalize_tensor_type, tensor_to_parquet_table
-from datasets.table import array_cast, cast_array_to_feature, embed_array_storage, table_cast
-
-schema = pa.schema([("x", external)])
-restored = pa.ipc.read_schema(pa.BufferReader(schema.serialize()))
-assert isinstance(restored.field("x").type, ExternalTensorType), "Datasets replaced the existing registration"
-feature = Tensor((2, 3) if fixed else (None, 3), "int32")
-assert Features.from_arrow_schema(restored) == Features({"x": feature})
-assert normalize_tensor_type(external) == feature()
-values = [[0, 1, 2, 3, 4, 5], None] if fixed else [
-    {"data": [0, 1, 2, 3, 4, 5], "shape": [2, 3]}, None
-]
-array = pa.ExtensionArray.from_storage(external, pa.array(values, type=storage_type))
-for result in [cast_array_to_feature(array, feature), embed_array_storage(array, feature)]:
-    assert result.type == feature()
-    assert result.storage.to_pylist() == values
-    assert result.storage.buffers() == array.storage.buffers()
-local = cast_array_to_feature(array, feature)
-assert array_cast(local, external).storage.to_pylist() == values
-assert table_cast(pa.table({"x": local}), schema).column("x").to_pylist() == values
-assert tensor_to_parquet_table(pa.table({"x": local}), schema).column("x").to_pylist() == values
-
-dataset = Dataset(pa.Table.from_arrays([array], schema=restored))
-for shape in [(2, 3), (None, 3), (None, None)]:
-    casted = dataset.cast_column("x", Tensor(shape, "float64"))
-    assert casted[0]["x"].tolist() == [[0, 1, 2], [3, 4, 5]]
-    assert casted[0]["x"].dtype == np.float64
-    assert casted[1]["x"] is None
-try:
-    dataset.cast_column("x", Tensor((None, 4), "int32"))
-except ValueError:
-    pass
-else:
-    raise AssertionError("Incompatible uniform_shape was accepted")
-
-for fmt in [None, "numpy", "pandas"]:
-    formatted = dataset.with_format(fmt)
-    row = formatted[0]["x"]
-    if fmt == "pandas":
-        row = row.iloc[0]
-    assert row.tolist() == [[0, 1, 2], [3, 4, 5]]
-    assert len(formatted[:]["x"]) == 2
-
-value = np.arange(6, dtype=np.int32).reshape(2, 3)
-features = Features({"x": List(feature)})
-nested = Dataset.from_dict({"x": [[value, value], None]}, features=features)
-nested = nested.cast(Features({"x": List(feature, length=2)}))
-assert nested[1]["x"] is None
-assert nested[0]["x"][0].tolist() == value.tolist()
-mapped = nested.map(lambda row: row, features=nested.features)
-assert mapped[0]["x"][0].tolist() == value.tolist()
-assert mapped[1]["x"] is None
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(fixed), str(strict_equality)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("sliced", [False, True])
 def test_tensor_nullable_list_with_hidden_children(shape, sliced):
     from datasets.table import array_cast, cast_array_to_feature
@@ -1243,7 +954,7 @@ def test_tensor_nullable_list_with_hidden_children(shape, sliced):
 def test_tensor_cast_zero_length_list(variable_list):
     from datasets.table import array_cast, cast_array_to_feature, table_cast
 
-    feature = Tensor((None, 3), "int32")
+    feature = Tensor((1, 3), "int32")
     child = pa.ExtensionArray.from_storage(feature(), pa.array([], type=feature().storage_type))
     target = pa.list_(feature(), 0)
     array = (
@@ -1258,7 +969,7 @@ def test_tensor_cast_zero_length_list(variable_list):
     assert table.column("x").to_pylist() == [[], None, []]
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("native_target", [False, True])
 def test_tensor_parquet_table_canonical_schema(shape, native_target):
     from datasets.features.tensor import tensor_to_parquet_table
@@ -1268,14 +979,14 @@ def test_tensor_parquet_table_canonical_schema(shape, native_target):
     native = pa.ipc.read_schema(pa.BufferReader(schema.serialize()))
     source_schema, target_schema = (schema, native) if native_target else (native, schema)
     source_type = source_schema.field("x").type
-    values = [[0, 1, 2, 3, 4, 5]] if shape == (2, 3) else [{"data": [0, 1, 2, 3, 4, 5], "shape": [2, 3]}]
+    values = [[0, 1, 2, 3, 4, 5]]
     array = pa.ExtensionArray.from_storage(source_type, pa.array(values, type=source_type.storage_type))
     table = tensor_to_parquet_table(pa.Table.from_arrays([array], schema=source_schema), target_schema)
     assert table.column("x").to_pylist() == values
     assert Features.from_arrow_schema(table.schema) == Features({"x": feature})
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3), (None, None)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("native_source", [False, True])
 @pytest.mark.parametrize("sliced", [False, True])
 @pytest.mark.parametrize("nesting", ["top", "list", "json_sibling", "required_fields"])
@@ -1289,8 +1000,6 @@ def test_tensor_parquet_null_storage(shape, native_source, sliced, nesting, tmp_
         schema = pa.ipc.read_schema(pa.BufferReader(schema.serialize()))
     arrow_type = schema.field("x").type
     values = [list(range(6)), [2**53 + 1] * 6, None, list(range(6)), None]
-    if shape != (2, 3):
-        values = [{"data": value, "shape": [2, 3]} if value is not None else None for value in values]
     array = pa.ExtensionArray.from_storage(arrow_type, pa.array(values, type=arrow_type.storage_type))
     if sliced:
         array = array.slice(1)
@@ -1343,10 +1052,8 @@ assert "datasets" not in sys.modules
 def test_tensor_array_cast_preserves_list_value_field(list_kind):
     from datasets.table import array_cast
 
-    feature = Tensor((None, 3), "int32")
-    child = pa.ExtensionArray.from_storage(
-        feature(), pa.array([{"data": [1, 2, 3], "shape": [1, 3]}], type=feature().storage_type)
-    )
+    feature = Tensor((1, 3), "int32")
+    child = pa.ExtensionArray.from_storage(feature(), pa.array([[1, 2, 3]], type=feature().storage_type))
     field = pa.field("custom", feature(), nullable=False, metadata={"unit": "test"})
     if list_kind == "fixed_size_list":
         target = pa.list_(field, 1)
@@ -1357,15 +1064,15 @@ def test_tensor_array_cast_preserves_list_value_field(list_kind):
         array = array_class.from_arrays([0, 1], child, type=target)
     casted = array_cast(array, target)
     assert casted.type.value_field.equals(field, check_metadata=True)
-    assert casted.to_pylist() == [[{"data": [1, 2, 3], "shape": [1, 3]}]]
+    assert casted.to_pylist() == [[[1, 2, 3]]]
 
 
 @pytest.mark.parametrize("large", [False, True])
 def test_tensor_list_cast_slice_after_null(large):
     from datasets.table import array_cast, cast_array_to_feature
 
-    feature = Tensor((None, 1), "int32")
-    values = [{"data": [i], "shape": [1, 1]} for i in range(4)]
+    feature = Tensor((1, 1), "int32")
+    values = [[i] for i in range(4)]
     children = pa.ExtensionArray.from_storage(feature(), pa.array(values, type=feature().storage_type))
     array_class = pa.LargeListArray if large else pa.ListArray
     array = array_class.from_arrays([0, 0, 2, 4], children, mask=pa.array([True, False, False])).slice(1)
@@ -1382,8 +1089,6 @@ def _innermost_values(array):
     while True:
         if isinstance(array, pa.ExtensionArray):
             array = array.storage
-        elif pa.types.is_struct(array.type):
-            array = array.field("data")
         elif (
             pa.types.is_list(array.type)
             or pa.types.is_large_list(array.type)
@@ -1415,8 +1120,6 @@ def _array_xd_dataset(feature, rows):
     [
         (Array2D((2, 3), "float32"), (2, 3)),
         (Array3D((2, 3, 4), "float32"), (2, 3, 4)),
-        (Array2D((None, 3), "float32"), (None, 3)),
-        (Array3D((None, 3, 4), "float32"), (None, 3, 4)),
     ],
 )
 def test_tensor_cast_from_array_xd_shares_the_values_buffer(array_feature, tensor_shape):
@@ -1489,15 +1192,6 @@ def test_tensor_cast_from_array_xd_rejects_a_different_shape():
         Tensor((3, 2), "float32").cast_storage(source.storage)
 
 
-def test_tensor_cast_from_array_xd_with_a_dynamic_inner_dimension_stays_correct():
-    rows = [np.arange(2 * k, dtype="float32").reshape(2, k) for k in (1, 2, 3)]
-    source = pa.array([row.tolist() for row in rows], type=pa.list_(pa.list_(pa.float32())))
-    cast = Tensor((2, None), "float32").cast_storage(source)
-    decoded = Dataset(pa.table({"x": cast})).cast(Features({"x": Tensor((2, None), "float32")}))["x"]
-    for original, result in zip(rows, decoded):
-        np.testing.assert_array_equal(original, result)
-
-
 def test_tensor_cast_from_a_sliced_array_xd_column_reads_back_through_datasets():
     rows = [np.full((2, 3), float(i), dtype="float32") for i in range(8)]
     source = _array_xd_dataset(Array2D((2, 3), "float32"), rows).data.column("x").chunk(0).slice(2, 3)
@@ -1511,31 +1205,7 @@ def test_tensor_cast_from_a_sliced_array_xd_column_reads_back_through_datasets()
     np.testing.assert_array_equal(np.stack(dataset.select([2, 0])[:]["x"]), expected[[2, 0]])
 
 
-@pytest.mark.parametrize("shape", [(0,), (2, 0), (0, 3)])
-def test_tensor_cast_from_nested_lists_with_a_zero_size_dimension(shape):
-    rows = np.zeros((3, *shape), dtype="float32")
-    nested = pa.array(
-        rows.tolist(), type=pa.list_(pa.float32()) if len(shape) == 1 else pa.list_(pa.list_(pa.float32()))
-    )
-    cast = Tensor(shape, "float32").cast_storage(nested)
-    assert len(cast) == 3 and cast.null_count == 0
-    dataset = Dataset(pa.table({"x": cast})).cast(Features({"x": Tensor(shape, "float32")}))
-    assert [row.shape for row in dataset["x"]] == [shape] * 3
-
-
-@pytest.mark.parametrize("with_null_row", [False, True])
-def test_tensor_cast_with_a_zero_length_dynamic_row_does_not_depend_on_nulls(with_null_row):
-    rows = [[[1.0, 2.0, 3.0]], [], [[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]] + ([None] if with_null_row else [])
-    storage = pa.array(rows, type=pa.list_(pa.list_(pa.float32())))
-    feature = Tensor((None, 3), "float32")
-    cast = feature.cast_storage(storage)
-    assert cast.null_count == (1 if with_null_row else 0)
-    dataset = Dataset(pa.table({"x": cast})).cast(Features({"x": feature}))
-    assert [None if row is None else row.shape for row in dataset["x"]][:3] == [(1, 3), (0, 3), (2, 3)]
-    np.testing.assert_array_equal(dataset["x"][2], np.array([[4, 5, 6], [7, 8, 9]], dtype="float32"))
-
-
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_cast_accepts_a_chunked_array(shape):
     rows = [np.arange(6, dtype="float32").reshape(2, 3) + i for i in range(4)]
     nested_type = pa.list_(pa.list_(pa.float32()))
@@ -1552,7 +1222,7 @@ def test_tensor_cast_accepts_a_chunked_array(shape):
         np.testing.assert_array_equal(row, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_cast_column_of_a_selected_range_reads_back_through_pyarrow(shape):
     rows = [np.full((2, 3), float(i), dtype="float32") for i in range(8)]
     dataset = _array_xd_dataset(Array2D(shape, "float32"), rows)
@@ -1566,45 +1236,7 @@ def test_tensor_cast_column_of_a_selected_range_reads_back_through_pyarrow(shape
         np.testing.assert_array_equal(row, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, None), (0, None), (2, 0), (3, 0, None), (None, None)])
-def test_tensor_rejects_an_empty_row_whose_shape_it_cannot_determine(shape):
-    nested_type = pa.float32()
-    for _ in shape:
-        nested_type = pa.list_(nested_type)
-    with pytest.raises(ValueError):
-        Tensor(shape, "float32").cast_storage(pa.array([[]], type=nested_type))
-    with pytest.raises(ValueError):
-        Dataset.from_dict({"x": [[]]}, features=Features({"x": Tensor(shape, "float32")}))
-
-
-@pytest.mark.parametrize(
-    "shape, empty_shape", [((None, 3), (0, 3)), ((0, 3), (0, 3)), ((None,), (0,)), ((None, 0), (0, 0))]
-)
-def test_tensor_reads_an_empty_row_the_same_way_from_python_and_from_arrow(shape, empty_shape):
-    feature = Tensor(shape, "float32")
-    nested_type = pa.float32()
-    for _ in shape:
-        nested_type = pa.list_(nested_type)
-    from_python = Dataset.from_dict({"x": [[]]}, features=Features({"x": feature}))
-    from_arrow = Dataset(pa.table({"x": pa.array([[]], type=nested_type)})).cast_column("x", feature)
-    assert from_python["x"][0].shape == empty_shape
-    assert from_arrow["x"][0].shape == empty_shape
-
-
-@pytest.mark.parametrize("shape", [(0, 3), (0,)])
-def test_tensor_cast_from_an_all_empty_null_list_column(shape):
-    column = Dataset.from_dict({"x": [[], []]}).data.column("x")
-    assert pa.types.is_null(column.type.value_type)
-    cast = Dataset(pa.table({"x": column})).cast_column("x", Tensor(shape, "float32"))
-    assert [row.shape for row in cast["x"]] == [shape, shape]
-
-
-def test_tensor_reads_an_empty_tuple_like_an_empty_list():
-    feature = Tensor((None, 3), "float32")
-    assert feature.encode_example(())["shape"] == feature.encode_example([])["shape"] == [0, 3]
-
-
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_cast_column_of_a_selected_range_of_booleans(shape):
     rows = [np.array([[i % 2, 1, 0], [0, i % 3 == 0, 1]], dtype=bool) for i in range(8)]
     dataset = _array_xd_dataset(Array2D(shape, "bool"), rows)
@@ -1613,7 +1245,7 @@ def test_tensor_cast_column_of_a_selected_range_of_booleans(shape):
         np.testing.assert_array_equal(row, expected)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 @pytest.mark.parametrize("sliced", [False, True])
 def test_tensor_cast_rejects_a_null_inside_a_row_on_the_fast_path_too(shape, sliced, monkeypatch):
     rows = [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[1.0, None, 3.0], [4.0, 5.0, 6.0]]]
@@ -1627,7 +1259,7 @@ def test_tensor_cast_rejects_a_null_inside_a_row_on_the_fast_path_too(shape, sli
     assert str(fast.value) == str(slow.value)
 
 
-@pytest.mark.parametrize("shape", [(2, 3), (None, 3)])
+@pytest.mark.parametrize("shape", [(2, 3)])
 def test_tensor_parquet_round_trip_keeps_column_metadata(shape, tmp_path):
     from datasets import load_dataset
 
@@ -1648,3 +1280,36 @@ def test_tensor_parquet_round_trip_keeps_column_metadata(shape, tmp_path):
     np.testing.assert_array_equal(restored["x"][0], np.ones((2, 3), dtype=np.int64))
     streamed = load_dataset("parquet", data_files=path, split="train", streaming=True)
     assert streamed.info.column_metadata == column_metadata
+
+
+def _fail_on_row_decoding(*args, **kwargs):
+    raise AssertionError("the rows should be read from the Arrow buffers, not decoded one by one")
+
+
+@pytest.mark.parametrize("layout", ["whole", "sliced", "chunked"])
+def test_tensor_numpy_and_pandas_formats_read_the_arrow_buffers(layout, monkeypatch):
+    rows = np.arange(60, dtype=np.float32).reshape(10, 2, 3)
+    dataset = Dataset.from_dict({"x": rows}, features=Features({"x": Tensor((2, 3), "float32")}))
+    expected = rows
+    if layout == "sliced":
+        dataset, expected = dataset.select(range(2, 7)), rows[2:7]
+        assert dataset.data.column("x").chunk(0).offset == 2
+    elif layout == "chunked":
+        dataset = concatenate_datasets([dataset.select(range(4)), dataset.select(range(4, 10))])
+        assert dataset.data.column("x").num_chunks == 2
+    monkeypatch.setattr(Tensor, "decode_example", _fail_on_row_decoding)
+    for column in [dataset.with_format("numpy")[:]["x"], dataset.with_format("numpy")["x"][:]]:
+        assert isinstance(column, np.ndarray)
+        assert column.dtype == np.float32
+        np.testing.assert_array_equal(column, expected)
+    frame = dataset.with_format("pandas")[:]
+    np.testing.assert_array_equal(np.stack(frame["x"]), expected)
+
+
+def test_tensor_numpy_format_with_null_rows_decodes_the_rows():
+    rows = [np.ones((2, 3), dtype=np.float32), None, np.zeros((2, 3), dtype=np.float32)]
+    dataset = Dataset.from_dict({"x": rows}, features=Features({"x": Tensor((2, 3), "float32")}))
+    column = dataset.with_format("numpy")[:]["x"]
+    assert column[1] is None
+    np.testing.assert_array_equal(column[0], rows[0])
+    np.testing.assert_array_equal(column[2], rows[2])

@@ -54,8 +54,6 @@ from .tensor import (
     contains_tensor,
     contains_tensor_type,
     is_tensor_type,
-    normalize_tensor_arrow_type,
-    normalize_tensor_type,
     tensor_from_parquet_schema,
 )
 from .translation import Translation, TranslationVariableLanguages
@@ -1713,15 +1711,11 @@ def generate_from_arrow_type(pa_type: pa.DataType) -> FeatureType:
         array_feature = [None, None, Array2D, Array3D, Array4D, Array5D][pa_type.ndims]
         return array_feature(shape=pa_type.shape, dtype=pa_type.value_type)
     elif is_tensor_type(pa_type):
-        pa_type = normalize_tensor_type(pa_type)
         if pa_type.dim_names:
             raise ValueError("Tensor does not support dimension names")
-        shape = pa_type.shape if isinstance(pa_type, pa.FixedShapeTensorType) else pa_type.uniform_shape
-        if shape is None:
-            shape = (None,) * pa_type.ndim
-        if pa_type.permutation and list(pa_type.permutation) != list(range(len(shape))):
+        if pa_type.permutation and list(pa_type.permutation) != list(range(len(pa_type.shape))):
             raise ValueError("Tensor does not support permuted dimensions")
-        return Tensor(tuple(shape), _arrow_to_datasets_dtype(pa_type.value_type))
+        return Tensor(tuple(pa_type.shape), _arrow_to_datasets_dtype(pa_type.value_type))
     elif isinstance(pa_type, pa.JsonType):
         return Json()
     elif isinstance(pa_type, pa.DataType):
@@ -2067,10 +2061,6 @@ class Features(dict):
             [`Features`]
         """
         pa_schema = tensor_from_parquet_schema(pa_schema)
-        pa_schema = pa.schema(
-            [field.with_type(normalize_tensor_arrow_type(field.type)) for field in pa_schema],
-            metadata=pa_schema.metadata,
-        )
         # try to load features from the arrow schema metadata
         metadata_features = Features()
         if pa_schema.metadata is not None and b"huggingface" in pa_schema.metadata:
@@ -2368,6 +2358,9 @@ class Features(dict):
         Returns:
             `list[Any]`
         """
+        if isinstance(self[column_name], Tensor) and isinstance(column, np.ndarray) and column.dtype != object:
+            # rows read at once from the Arrow buffers are already NumPy arrays of the feature's shape and dtype
+            return column
         return (
             [
                 decode_nested_example(self[column_name], value, token_per_repo_id=token_per_repo_id)
@@ -2392,19 +2385,10 @@ class Features(dict):
         Returns:
             `dict[str, list[Any]]`
         """
-        decoded_batch = {}
-        for column_name, column in batch.items():
-            decoded_batch[column_name] = (
-                [
-                    decode_nested_example(self[column_name], value, token_per_repo_id=token_per_repo_id)
-                    if value is not None
-                    else None
-                    for value in column
-                ]
-                if self._column_requires_decoding[column_name]
-                else column
-            )
-        return decoded_batch
+        return {
+            column_name: self.decode_column(column, column_name, token_per_repo_id=token_per_repo_id)
+            for column_name, column in batch.items()
+        }
 
     def copy(self) -> "Features":
         """
