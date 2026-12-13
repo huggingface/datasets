@@ -595,16 +595,14 @@ class TsFile(datasets.ArrowBasedBuilder):
                 ts_parts.append(np.asarray(batch.column(time_col).to_numpy(), dtype=np.int64))
                 for f in fields_to_query:
                     col = batch.column(f)
-                    # tsfile's arrow reader tags TIMESTAMP / DATE field columns
-                    # with a fixed unit (e.g. ``timestamp[ns]``) regardless of
-                    # the value's original write unit. Reinterpret as raw
-                    # int64/int32 ticks so the downstream
-                    # ``pa.array(type=timestamp[<our unit>])`` treats them as
-                    # ticks in the unit declared by our schema, instead of
-                    # cross-unit casting (which would raise on data loss).
                     if pa.types.is_timestamp(col.type):
+                        # TsFile labels timestamps as nanoseconds. Keep the raw ticks so the
+                        # output schema can interpret them in the configured timestamp unit.
                         field_parts[f].append(col.cast(pa.int64()).to_numpy(zero_copy_only=False))
                     elif pa.types.is_date(col.type):
+                        # TsFile 2.5.0 uses local time to convert DATE to Arrow date32. Changes
+                        # in the UTC offset since 1970 can shift a date by one day. The batch
+                        # already contains the converted day count, so we preserve it here.
                         field_parts[f].append(col.cast(pa.int32()).to_numpy(zero_copy_only=False))
                     else:
                         field_parts[f].append(col.to_numpy(zero_copy_only=False))
