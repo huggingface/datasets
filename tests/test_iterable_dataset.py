@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import json
+import logging
 import os
 import pickle
 import sys
@@ -1505,6 +1507,126 @@ def test_map_async():
 
 
 @pytest.mark.parametrize("batched", [False, True])
+def test_map_async_stop_early_cancels_tasks(batched):
+    """Stopping an async map early must not leave pending tasks nor a dangling event loop behind.
+
+    A "break" in the consumer closes the iterator with a GeneratorExit; tasks that are not canceled then get
+    garbage collected while still pending, which makes asyncio log one "Task was destroyed but it is pending!"
+    error per task, and the event loop they were created on is never closed.
+    """
+    dset = Dataset.from_dict({"x": range(200)}).to_iterable_dataset()
+
+    if batched:
+
+        async def f(batch):
+            if min(batch["x"]) >= 3:  # only the first batch is meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": [1] * len(batch["x"])}
+
+    else:
+
+        async def f(example):
+            if example["x"] >= 3:  # only the first examples are meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": 1}
+
+    dset = dset.map(f, batched=batched, batch_size=4)
+    ex_iterable = dset._ex_iterable
+
+    iterator = iter(dset)
+    for _ in range(3):
+        next(iterator)
+
+    loops_and_tasks = list(ex_iterable._owned_loops_and_tasks)
+    pending_before = sum(1 for _, tasks in loops_and_tasks for task in tasks if not task.done())
+    assert pending_before > 0
+
+    iterator.close()
+
+    assert ex_iterable._owned_loops_and_tasks == []
+    assert all(task.done() for _, tasks in loops_and_tasks for task in tasks)
+    # The loop is kept open on purpose: the next iteration reuses it (see _AsyncMapLoopCache).
+    assert all(not loop.is_closed() for loop, _ in loops_and_tasks)
+
+
+def test_map_async_reuses_event_loop_across_iterations():
+    """An asyncio object created once must survive from one "iter()" to the next.
+
+    An asyncio.Semaphore binds itself to the loop of its first use and then raises "is bound to a different event
+    loop" when used from another one. Creating the object outside of the map function (a module level semaphore, a
+    shared aiohttp session, a limiter held by a dataset wrapper...) therefore only works if iterations share a loop.
+    """
+    semaphore = asyncio.Semaphore(2)
+
+    async def f(example):
+        async with semaphore:
+            await asyncio.sleep(0)
+            return {"y": example["x"] + 1}
+
+    dset = Dataset.from_dict({"x": range(6)}).to_iterable_dataset().map(f)
+
+    assert [example["y"] for example in dset] == [1, 2, 3, 4, 5, 6]
+    assert [example["y"] for example in dset] == [1, 2, 3, 4, 5, 6]
+    # resuming iterates the dataset again too, which used to fail the same way
+    iterator = iter(dset)
+    assert [next(iterator)["y"] for _ in range(3)] == [1, 2, 3]
+    mid_iteration_state = dset.state_dict()
+    iterator.close()
+    dset.load_state_dict(mid_iteration_state)
+    assert [example["y"] for example in dset] == [4, 5, 6]
+
+
+def test_map_async_loop_is_closed_when_the_dataset_is_dropped():
+    """Reusing the loop must not turn it into a resource leak: it is closed with the dataset."""
+
+    async def f(example):
+        await asyncio.sleep(0)
+        return {"y": example["x"]}
+
+    dset = Dataset.from_dict({"x": range(3)}).to_iterable_dataset().map(f)
+    assert [example["y"] for example in dset] == [0, 1, 2]
+
+    (loop,) = list(dset._ex_iterable._async_map_loops._loops.values())
+    assert not loop.is_closed()
+
+    # a dataset derived from it ("skip"/"take" copy the iterable tree at iteration time) shares the same loop, so
+    # it stays open until the last of them is gone
+    derived = dset.take(2)
+    assert [example["y"] for example in derived] == [0, 1]
+    del derived
+    gc.collect()
+    assert not loop.is_closed()
+
+    del dset
+    gc.collect()
+    assert loop.is_closed()
+
+
+def test_map_async_error_is_reported_once(caplog, monkeypatch):
+    """The failures of the other in-flight examples must not spam the logs.
+
+    Every example of an async map runs in its own task, and asyncio logs one "Task exception was never
+    retrieved" traceback for every task whose exception nobody took. Only the first failure reaches the
+    consumer, so the other ones bury it under one identical traceback per in-flight example.
+    """
+    monkeypatch.setattr(config, "MAX_NUM_RUNNING_ASYNC_MAP_FUNCTIONS_IN_PARALLEL", 10)
+    dset = Dataset.from_dict({"x": range(200)}).to_iterable_dataset()
+
+    async def f(example):
+        await asyncio.sleep(0)
+        raise ValueError("boom")
+
+    dset = dset.map(f)
+
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        with pytest.raises(ValueError, match="boom"):
+            next(iter(dset))
+        gc.collect()
+
+    assert not [record for record in caplog.records if "Task exception was never retrieved" in record.getMessage()]
+
+
+@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("use_arrow", [False, True])
 @pytest.mark.parametrize("max_concurrency", [2, 1000])
 @pytest.mark.parametrize("wrapper", [lambda function: function, _wrap_async])
@@ -2786,6 +2908,82 @@ def test_iterable_dataset_state_dict_not_frozen_by_sibling_dataset(source_kind, 
     assert seen + [example["id"] for example in resumed] == expected
 
 
+def test_iterable_dataset_load_state_dict_resumes_only_once():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    assert consumed + list(resumed) == all_examples
+    # later passes in the same epoch read the whole dataset again
+    assert list(resumed) == all_examples
+    assert list(resumed) == all_examples
+
+
+def test_iterable_dataset_load_state_dict_restores_epoch():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    dataset.set_epoch(1)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    assert resumed.epoch == 1
+    # resumes right away, without calling set_epoch(1) first
+    assert consumed + list(resumed) == all_examples
+
+
+def test_iterable_dataset_set_epoch_after_load_state_dict():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    # setting the same epoch keeps the loaded state
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    resumed.set_epoch(0)
+    assert consumed + list(resumed) == all_examples
+
+    # moving to another epoch drops it, even when coming back to the checkpoint's epoch
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    resumed.set_epoch(1)
+    resumed.set_epoch(0)
+    assert list(resumed) == all_examples
+
+
+@pytest.mark.parametrize("drop_last_batch", [False, True])
+def test_iterable_dataset_batched_iter_resumes_only_once(drop_last_batch):
+    def gen():
+        yield from ({"id": i} for i in range(5))
+
+    dataset = IterableDataset.from_generator(gen)
+    it = iter(dataset)
+    for _ in range(4):
+        next(it)
+    resumed = IterableDataset.from_generator(gen)
+    resumed.load_state_dict(dataset.state_dict())
+    # the resumed pass has no full batch left, but it still uses up the loaded state
+    assert list(resumed.iter(batch_size=2, drop_last_batch=drop_last_batch)) == (
+        [] if drop_last_batch else [{"id": [4]}]
+    )
+    expected = [{"id": [0, 1]}, {"id": [2, 3]}] + ([] if drop_last_batch else [{"id": [4]}])
+    assert list(resumed.iter(batch_size=2, drop_last_batch=drop_last_batch)) == expected
+
+
 @pytest.mark.parametrize("method", ["skip", "take"])
 @pytest.mark.parametrize("source_kind", ["python", "arrow"])
 @pytest.mark.parametrize("shuffle_before", [False, True])
@@ -3772,6 +3970,34 @@ def test_resume_dataloader_twice(num_workers):
     dl.load_state_dict(state_2)
     remainder = list(dl)
     assert consumed + remainder == all_examples
+
+
+@require_torchdata_stateful_dataloader
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_resume_dataloader_then_more_epochs(num_workers):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+
+    def make_dataloader():
+        return StatefulDataLoader(
+            IterableDataset(ex_iterable), batch_size=None, num_workers=num_workers, persistent_workers=num_workers > 0
+        )
+
+    all_examples = list(make_dataloader())
+
+    dl = make_dataloader()
+    it = iter(dl)
+    consumed = [next(it) for _ in range(2)]
+    state_dict = dl.state_dict()
+    del it
+
+    dl = make_dataloader()
+    dl.load_state_dict(state_dict)
+    assert consumed + list(dl) == all_examples
+    # the epochs after the resumed one start from the beginning
+    assert list(dl) == all_examples
+    assert list(dl) == all_examples
 
 
 @pytest.mark.parametrize("consume", [1, 500, 1500])
