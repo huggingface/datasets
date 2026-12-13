@@ -58,9 +58,10 @@ Map files to splits explicitly:
 
 ## Streaming remote files
 
-Use `streaming=True` to read a TsFile through a seekable remote filesystem. For HTTP(S)
-URLs, install the HTTP filesystem dependencies and use a server that supports byte-range
-requests. Filesystem buffering can fetch an entire small file.
+Use `streaming=True` to read a TsFile through a seekable remote filesystem. Datasets on the
+Hugging Face Hub use `HfFileSystem` and need no extra HTTP dependencies. For HTTP(S) URLs
+outside the Hub, install `fsspec[http]` and use a server that supports byte-range requests.
+Filesystem buffering can fetch an entire small file.
 
 ```bash
 pip install "fsspec[http]"

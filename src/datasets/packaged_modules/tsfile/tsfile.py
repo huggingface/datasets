@@ -36,11 +36,13 @@ from __future__ import annotations
 import datetime as _dt
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from typing import Any, Literal, Optional
 
 import numpy as np
 import pyarrow as pa
 from fsspec.caching import BlockCache, BytesCache, ReadAheadCache
+from packaging.version import Version
 
 import datasets
 from datasets.builder import Key
@@ -273,6 +275,10 @@ class TsFile(datasets.ArrowBasedBuilder):
         self._requested_fields = [c.lower() for c in self.config.columns] if self.config.columns else None
 
         all_files = [f for files in data_files.values() for f in files]
+        # Check once before the per-file error policy can skip an incompatible SDK.
+        has_remote_files = any(not is_local_path(file) for file in all_files)
+        if has_remote_files and Version(package_version("tsfile")) < Version("2.5.0"):
+            raise ImportError('Streaming remote TsFiles requires tsfile>=2.5.0. Run pip install -U "tsfile>=2.5.0".')
         scan = self._scan_metadata(all_files)
         if scan is None:
             raise ValueError(
@@ -737,7 +743,14 @@ class TsFile(datasets.ArrowBasedBuilder):
             try:
                 source = stack.enter_context(open(file, "rb"))
                 cache = getattr(source, "cache", None)
-                if isinstance(cache, (BytesCache, ReadAheadCache)) and cache.blocksize > _REMOTE_BLOCK_SIZE:
+                storage_options = getattr(getattr(source, "fs", None), "storage_options", {})
+                if (
+                    isinstance(cache, (BytesCache, ReadAheadCache))
+                    and cache.size is not None
+                    and cache.blocksize == getattr(source, "DEFAULT_BLOCK_SIZE", None)
+                    and cache.blocksize > _REMOTE_BLOCK_SIZE
+                    and "block_size" not in storage_options
+                ):
                     # TsFile seeks between metadata and data, so keep recently read blocks across seeks.
                     source.cache = BlockCache(
                         _REMOTE_BLOCK_SIZE, cache.fetcher, cache.size, maxblocks=_REMOTE_CACHE_BLOCKS
