@@ -4000,6 +4000,32 @@ def test_resume_dataloader_then_more_epochs(num_workers):
     assert list(dl) == all_examples
 
 
+@require_torchdata_stateful_dataloader
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_dataloader_shuffled(num_workers):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    dataset = IterableDataset(ex_iterable).shuffle(seed=42, buffer_size=10)
+
+    def make_dataloader():
+        return StatefulDataLoader(dataset, batch_size=None, num_workers=num_workers)
+
+    dl = make_dataloader()
+    it = iter(dl)
+    consumed = [next(it) for _ in range(20)]
+    state_dict = dl.state_dict()
+    del it
+
+    dl = make_dataloader()
+    dl.load_state_dict(state_dict)
+    remainder = list(dl)
+    # examples in the shuffle buffers are lost when resuming, but nothing is yielded twice
+    keys = [(x["filepath"], x["id"]) for x in consumed + remainder]
+    assert len(remainder) > 0
+    assert len(keys) == len(set(keys))
+
+
 @pytest.mark.parametrize("consume", [1, 500, 1500])
 @pytest.mark.parametrize("batched", [False, True])
 def test_iterable_dataset_filter_resume_state_dict(consume, batched):
