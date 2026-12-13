@@ -4,7 +4,7 @@ Use [`AtomicStructure`] to store structure files in a dataset and decode them la
 
 Source paths and bytes are stored unchanged. Structures are read with AtomWorks only when a row is decoded; casting a column does not parse its files. Live atom arrays, RDKit molecules and ASE objects are serialized as Zstandard-compressed BinaryCIF (`.bcif.zst`) by default. Saving or uploading preserves these compressed bytes; original source files keep their existing format and compression.
 
-AtomicStructure decoding requires [AtomWorks 3.1.0 or newer](https://github.com/RosettaCommons/atomworks) and Python 3.12 or newer:
+AtomicStructure decoding requires [AtomWorks 3.1.2 or newer](https://github.com/RosettaCommons/atomworks) and Python 3.12 or newer:
 
 ```sh
 pip install "datasets[bio]"

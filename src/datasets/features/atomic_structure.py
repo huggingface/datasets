@@ -59,7 +59,7 @@ class AtomicStructure:
 
     Inputs may be paths, file bytes, dictionaries with `path` and/or `bytes`, biotite
     atom arrays or stacks, RDKit `Mol`, or ASE `Atoms`. Decoding and live-object
-    serialization require Python 3.12+ and AtomWorks 3.1.0+. Supported files are PDB, mmCIF,
+    serialization require Python 3.12+ and AtomWorks 3.1.2+. Supported files are PDB, mmCIF,
     BinaryCIF, MOL/SDF (first record), and Mol2, optionally gzip, bz2 or zstd compressed.
     MOL/SDF and Mol2 bytes need a filename in `path` to identify the format.
     RDKit inputs retain all conformers; molecules without coordinates keep NaN coordinates.
@@ -436,14 +436,14 @@ def _is_bcif(data: bytes) -> bool:
 def _require_atomworks():
     if not config.ATOMWORKS_AVAILABLE:
         raise ImportError(
-            "To decode or serialize atomic structures, please install 'atomworks>=3.1.0' (Python >=3.12)."
+            "To decode or serialize atomic structures, please install 'atomworks>=3.1.2' (Python >=3.12)."
         )
     try:
         from atomworks.io import atom_array_from_file, atom_array_to_file, parse, prepare_atom_array  # noqa: F401
     except ImportError as error:
         raise ImportError(
-            "AtomicStructure requires AtomWorks >=3.1.0 with the atom-array IO API. "
-            "Install atomworks>=3.1.0 and let it select its compatible Biotite dependency. "
+            "AtomicStructure requires AtomWorks >=3.1.2 with the atom-array IO API. "
+            "Install atomworks>=3.1.2 and let it select its compatible Biotite dependency. "
             f"Original import error: {error}"
         ) from error
 

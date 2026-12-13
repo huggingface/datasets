@@ -450,7 +450,7 @@ def test_save_and_load_from_disk(tmp_path):
 def test_missing_atomworks_raises(monkeypatch):
     monkeypatch.setattr("datasets.config.ATOMWORKS_AVAILABLE", False)
     assert AtomicStructure().encode_example(str(CIF_FILE)) == {"path": str(CIF_FILE), "bytes": None}
-    with pytest.raises(ImportError, match="please install 'atomworks>=3.1.0'"):
+    with pytest.raises(ImportError, match="please install 'atomworks>=3.1.2'"):
         AtomicStructure().decode_example({"bytes": b"", "path": None})
 
 
@@ -594,7 +594,7 @@ def test_old_atomworks_api_has_actionable_import_error(monkeypatch):
 
     monkeypatch.setattr("datasets.config.ATOMWORKS_AVAILABLE", True)
     monkeypatch.setitem(sys.modules, "atomworks.io", ModuleType("atomworks.io"))
-    with pytest.raises(ImportError, match="AtomWorks >=3.1.0"):
+    with pytest.raises(ImportError, match="AtomWorks >=3.1.2"):
         AtomicStructure().decode_example({"bytes": b"unused", "path": None})
 
 

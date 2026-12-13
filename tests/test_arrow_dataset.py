@@ -33,8 +33,7 @@ from datasets.dataset_dict import DatasetDict
 from datasets.features import (
     Array2D,
     Array3D,
-    BioSequence,
-    BioStructure,
+    AtomicStructure,
     ClassLabel,
     Features,
     Image,
@@ -4829,7 +4828,7 @@ class StratifiedTest(TestCase):
             assert len(d1["test"]["text"]) == test_size
 
 
-@pytest.mark.parametrize("feature_cls", [BioSequence, BioStructure, Image, Mesh, Nifti, Pdf, Video])
+@pytest.mark.parametrize("feature_cls", [AtomicStructure, Image, Mesh, Nifti, Pdf, Video])
 def test_dataset_estimate_nbytes_counts_external_files(feature_cls, tmp_path):
     # the size of files referenced by path decides the number of shards and the row group size in push_to_hub,
     # so it must be counted for every feature whose files get embedded
