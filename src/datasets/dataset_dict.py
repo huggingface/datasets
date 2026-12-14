@@ -29,6 +29,7 @@ from huggingface_hub.utils import HfHubHTTPError, RepositoryNotFoundError
 from . import __version__, config
 from .arrow_dataset import (
     Dataset,
+    _append_to_repo,
     _get_updated_dataset_card,
 )
 from .features import Features
@@ -495,6 +496,29 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
         """
         self._check_values_type()
         return DatasetDict({k: dataset.select_columns(column_names=column_names) for k, dataset in self.items()})
+
+    def with_column_metadata(self, column_metadata: dict[str, dict[str, str]]) -> "DatasetDict":
+        """
+        Return a dataset dict with the given metadata for some columns of every split.
+        See [`~datasets.Dataset.with_column_metadata`] for more details.
+
+        Args:
+            column_metadata (`dict[str, dict[str, str]]`):
+                Mapping from column name to its new metadata, a dict of strings like the metadata of Arrow fields.
+                It replaces the current metadata of these columns, and an empty dict removes it.
+
+        Example:
+
+        ```py
+        >>> from datasets import load_dataset
+        >>> ds = load_dataset("cornell-movie-review-data/rotten_tomatoes")
+        >>> ds = ds.with_column_metadata({"text": {"language": "en"}})
+        >>> ds["train"].info.column_metadata
+        {'text': {'language': 'en'}}
+        ```
+        """
+        self._check_values_type()
+        return DatasetDict({k: dataset.with_column_metadata(column_metadata) for k, dataset in self.items()})
 
     def class_encode_column(self, column: str, include_nulls: bool = False) -> "DatasetDict":
         """Casts the given column as [`~datasets.features.ClassLabel`] and updates the tables.
@@ -1636,6 +1660,8 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
         num_shards: Optional[dict[str, int]] = None,
         embed_external_files: bool = True,
         num_proc: Optional[int] = None,
+        num_threads: Optional[int] = None,
+        append: bool = False,
     ) -> Optional[CommitInfo]:
         """Pushes the [`DatasetDict`] to the hub as a Parquet dataset.
         The [`DatasetDict`] is pushed using HTTP requests and does not need to have neither git or git-lfs installed.
@@ -1706,6 +1732,23 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
 
                 <Added version="4.0.0"/>
 
+            num_threads (`int`, *optional*, defaults to `None`):
+                Number of threads converting the shards to Parquet and uploading them, when `num_proc` isn't set.
+                Each thread handles one shard at a time, so at most `num_threads` shards are on disk at once.
+                Defaults to 5, like the uploads of `huggingface_hub`. Set it to 0 or 1 to convert and upload
+                the shards one after the other.
+
+                <Added version="5.3.0"/>
+
+            append (`bool`, defaults to `False`):
+                Append rows to existing splits, preserving their features and rows. Only the last Parquet
+                shard in the card's mapping order, across all listed directories, is downloaded and
+                extended. If it would exceed `max_shard_size`, it is kept and
+                the new rows are written to new shards. With `num_shards`, specify the total number
+                of shards in the split after appending; it cannot be smaller than the existing count.
+                New or renumbered shards use `data_dir`. Other splits and configurations are preserved.
+                Supported for dataset repositories only.
+
         Return:
             huggingface_hub.CommitInfo
 
@@ -1753,6 +1796,8 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
             data_dir = config_name if config_name != "default" else "data"  # for backward compatibility
 
         api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
+        if append and repo_id.startswith("buckets/"):
+            raise ValueError("append=True is only supported for dataset repositories, not buckets.")
         if repo_id.startswith("buckets/"):
             _, _namespace, _bucket_name, *_path_segments = repo_id.split("/")
             try:
@@ -1773,6 +1818,7 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
         else:
             try:
@@ -1804,6 +1850,8 @@ class DatasetDict(dict[Union[str, NamedSplit], "Dataset"]):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
+                append=append,
             )
 
 
@@ -2340,6 +2388,7 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
         num_shards: Optional[dict[str, int]] = None,
         embed_external_files: bool = True,
         num_proc: Optional[int] = None,
+        num_threads: Optional[int] = None,
     ) -> CommitInfo:
         """Pushes the [`IterableDatasetDict`] to the hub as a Parquet dataset.
         The [`IterableDatasetDict`] is pushed using HTTP requests and does not need to have neither git or git-lfs installed.
@@ -2404,6 +2453,14 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
                 Multiprocessing is disabled by default.
 
                 <Added version="4.0.0"/>
+
+            num_threads (`int`, *optional*, defaults to `None`):
+                Number of threads converting the shards to Parquet and uploading them, when `num_proc` isn't set.
+                Each thread handles one shard at a time, so at most `num_threads` shards are on disk at once.
+                Defaults to 5, like the uploads of `huggingface_hub`. Set it to 0 or 1 to convert and upload
+                the shards one after the other.
+
+                <Added version="5.3.0"/>
 
         Return:
             huggingface_hub.CommitInfo
@@ -2478,6 +2535,7 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
                 num_shards=num_shards.get(split),
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
         else:
             try:
@@ -2509,6 +2567,7 @@ class IterableDatasetDict(dict[Union[str, NamedSplit], IterableDataset]):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
 
 
@@ -2527,7 +2586,27 @@ def _push_to_repo(
     num_shards: Optional[dict[str, Optional[int]]] = None,
     embed_external_files: bool = True,
     num_proc: Optional[int] = None,
+    num_threads: Optional[int] = None,
+    append: bool = False,
 ) -> CommitInfo:
+    if append:
+        return _append_to_repo(
+            dset_dict,
+            repo_id=repo_id,
+            config_name=config_name,
+            set_default=set_default,
+            data_dir=data_dir,
+            commit_message=commit_message,
+            commit_description=commit_description,
+            token=token,
+            revision=revision,
+            create_pr=create_pr,
+            max_shard_size=max_shard_size,
+            num_shards=num_shards,
+            embed_external_files=embed_external_files,
+            num_proc=num_proc,
+            num_threads=num_threads,
+        )
     api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
     resolved_output_path = HfFileSystemResolvedRepositoryPath(
         repo_id=repo_id, repo_type="dataset", revision=revision or "main", path_in_repo=""
@@ -2551,6 +2630,7 @@ def _push_to_repo(
             create_pr=create_pr,
             embed_external_files=embed_external_files,
             num_proc=num_proc,
+            num_threads=num_threads,
         )
         additions += split_additions
         new_parquet_paths += split_new_parquet_paths
@@ -2696,6 +2776,7 @@ def _push_to_bucket(
     num_shards: Optional[dict[str, Optional[int]]] = None,
     embed_external_files: bool = True,
     num_proc: Optional[int] = None,
+    num_threads: Optional[int] = None,
 ) -> None:
     api = HfApi(endpoint=config.HF_ENDPOINT, token=token, library_name="datasets", library_version=__version__)
     resolved_output_path = HfFileSystemResolvedBucketPath(bucket_id=bucket_id, path=path)
@@ -2725,6 +2806,7 @@ def _push_to_bucket(
             create_pr=False,
             embed_external_files=embed_external_files,
             num_proc=num_proc,
+            num_threads=num_threads,
         )
         additions += split_additions
         new_parquet_paths += split_new_parquet_paths
