@@ -29,7 +29,7 @@ You can load your own dataset using the paths to your structure files. Use the [
 
 Decoded output is an `AtomArrayPlus` for one model, an `AtomArrayPlusStack` for multiple models with matching atoms, or a list of arrays for models with differing atom sets.
 
-mmCIF (`.cif`, `.mmcif`), BinaryCIF (`.bcif`), PDB (`.pdb`, `.ent`), MOL/SDF (`.mol`, `.sdf`, first record) and Mol2 (`.mol2`) files are supported, optionally compressed with gzip, bz2 or zstd. RDKit `Mol`, ASE `Atoms` and Biotite `AtomArray` objects can be used instead of paths. MOL/SDF and Mol2 bytes need a `path` with the corresponding extension so the decoder can identify the format.
+mmCIF (`.cif`, `.mmcif`), BinaryCIF (`.bcif`), PDB (`.pdb`, `.ent`), MOL/SDF (`.mol`, `.sdf`, first record) and Mol2 (`.mol2`) files are supported, optionally compressed with gzip, bz2, xz, lz4 or zstd. RDKit `Mol`, ASE `Atoms` and Biotite `AtomArray` objects can be used instead of paths. MOL/SDF and Mol2 bytes need a `path` with the corresponding extension so the decoder can identify the format.
 
 RDKit inputs keep all conformers and the annotations supported by AtomWorks' converter. Molecules without conformers retain missing coordinates instead of generating new ones. ASE inputs keep existing atom, residue and chain names; missing names are filled automatically without collisions. Store ASE `info`, calculator results and other application metadata in separate dataset columns. Vector arrays such as momenta are unsupported custom annotations and raise an error.
 

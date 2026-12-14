@@ -1,6 +1,7 @@
 import bz2
 import gzip
 import io
+import lzma
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ import pytest
 from datasets import AtomicStructure, Dataset, Features, Value, load_from_disk
 from datasets.features.features import generate_from_dict
 
-from ..utils import require_atomworks, require_zstandard
+from ..utils import require_atomworks, require_lz4, require_zstandard
 
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -83,9 +84,22 @@ def test_encode_file_inputs(shared_datadir, filename, build_example):
 
 
 @require_atomworks
-@pytest.mark.parametrize("compress", [gzip.compress, bz2.compress, pytest.param("zstd", marks=require_zstandard)])
+@pytest.mark.parametrize(
+    "compress",
+    [
+        gzip.compress,
+        bz2.compress,
+        lzma.compress,
+        pytest.param("lz4", marks=require_lz4),
+        pytest.param("zstd", marks=require_zstandard),
+    ],
+)
 def test_encode_compressed(compress):
-    if compress == "zstd":
+    if compress == "lz4":
+        import lz4.frame
+
+        compress = lz4.frame.compress
+    elif compress == "zstd":
         import zstandard
 
         compress = zstandard.ZstdCompressor().compress
@@ -771,6 +785,23 @@ def test_decode_remote_file(monkeypatch, path, token):
         {"path": path, "bytes": None}, token_per_repo_id={"user/structures": "test-token"}
     )
     _assert_same_atoms(atoms, _parse_with_atomworks(CIF_FILE))
+
+
+@require_atomworks
+@pytest.mark.parametrize("kind", ["array", "rdkit", "ase"])
+def test_encode_empty_live_structures_raise(kind):
+    if kind == "array":
+        from biotite.structure import AtomArray
+
+        value = AtomArray(0)
+    elif kind == "rdkit":
+        Chem = pytest.importorskip("rdkit.Chem")
+        value = Chem.MolFromSmiles("")
+    else:
+        ase = pytest.importorskip("ase")
+        value = ase.Atoms()
+    with pytest.raises(ValueError, match="empty model"):
+        AtomicStructure().encode_example(value)
 
 
 @require_atomworks

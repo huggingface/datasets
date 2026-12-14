@@ -2,6 +2,7 @@
 
 import bz2
 import gzip
+import lzma
 import os
 import shutil
 import textwrap
@@ -15,12 +16,22 @@ from datasets.data_files import DataFilesDict, get_data_patterns
 from datasets.download.streaming_download_manager import StreamingDownloadManager
 from datasets.packaged_modules.mmcif.mmcif import MmcifFolder, MmcifFolderConfig
 
-from ..utils import require_atomworks, require_zstandard
+from ..utils import require_atomworks, require_lz4, require_zstandard
 
 
 @require_atomworks
 @pytest.mark.parametrize("file_type", ["pdb", "cif", "bcif"])
-@pytest.mark.parametrize("compression", [None, "gz", "bz2", pytest.param("zst", marks=require_zstandard)])
+@pytest.mark.parametrize(
+    "compression",
+    [
+        None,
+        "gz",
+        "bz2",
+        "xz",
+        pytest.param("lz4", marks=require_lz4),
+        pytest.param("zst", marks=require_zstandard),
+    ],
+)
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
 def test_compressed_structure_folders_keep_labels(tmp_path, file_type, compression, archived, streaming):
@@ -35,6 +46,12 @@ def test_compressed_structure_folders_keep_labels(tmp_path, file_type, compressi
         payload = gzip.compress(payload)
     elif compression == "bz2":
         payload = bz2.compress(payload)
+    elif compression == "xz":
+        payload = lzma.compress(payload)
+    elif compression == "lz4":
+        import lz4.frame
+
+        payload = lz4.frame.compress(payload)
     elif compression == "zst":
         import zstandard
 

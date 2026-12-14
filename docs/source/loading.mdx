@@ -309,7 +309,7 @@ further preparation and `assembly` to build a biological assembly, without alter
 >>> dataset = load_dataset("pdb", data_dir="path/to/structures", features=features)
 ```
 
-Extensions `.pdb` and `.ent` are supported, optionally compressed with gzip, bz2 or zstd.
+Extensions `.pdb` and `.ent` are supported, optionally compressed with gzip, bz2, xz, lz4 or zstd.
 
 For example, stream a PDB structure from [RosettaCommons/SAAINTDB](https://huggingface.co/datasets/RosettaCommons/SAAINTDB):
 
@@ -394,7 +394,7 @@ further preparation and `assembly` to build a biological assembly, without alter
 >>> dataset = load_dataset("mmcif", data_dir="path/to/structures", features=features)
 ```
 
-Extensions `.cif`, `.mmcif` and `.bcif` (BinaryCIF) are supported, optionally compressed with gzip, bz2 or zstd.
+Extensions `.cif`, `.mmcif` and `.bcif` (BinaryCIF) are supported, optionally compressed with gzip, bz2, xz, lz4 or zstd.
 
 For example, stream an ESMFold2-predicted structure from [genesisml/PocketWatch](https://huggingface.co/datasets/genesisml/PocketWatch):
 

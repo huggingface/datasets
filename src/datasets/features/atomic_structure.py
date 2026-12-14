@@ -1,6 +1,7 @@
 import bz2
 import gzip
 import io
+import lzma
 import os
 import sys
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ import pyarrow.compute as pc
 
 from .. import config
 from ..download.download_config import DownloadConfig
-from ..utils.file_utils import is_local_path, xopen
+from ..utils.file_utils import SINGLE_FILE_COMPRESSION_EXTENSION_TO_PROTOCOL, is_local_path, xopen
 from ..utils.py_utils import string_to_dict
 
 
@@ -20,9 +21,6 @@ if TYPE_CHECKING:
     from atomworks.io.utils.atom_array_plus import AtomArrayPlus, AtomArrayPlusStack
 
     from .features import FeatureType
-
-
-_COMPRESSION_EXTENSIONS = (".gz", ".gzip", ".bz2", ".zst", ".zstd")
 
 
 class _AtomicStructureModels(list):
@@ -60,7 +58,7 @@ class AtomicStructure:
     Inputs may be paths, file bytes, dictionaries with `path` and/or `bytes`, biotite
     atom arrays or stacks, RDKit `Mol`, or ASE `Atoms`. Decoding and live-object
     serialization require Python 3.12+ and AtomWorks 3.1.2+. Supported files are PDB, mmCIF,
-    BinaryCIF, MOL/SDF (first record), and Mol2, optionally gzip, bz2 or zstd compressed.
+    BinaryCIF, MOL/SDF (first record), and Mol2, optionally gzip, bz2, xz, lz4 or zstd compressed.
     MOL/SDF and Mol2 bytes need a filename in `path` to identify the format.
     RDKit inputs retain all conformers; molecules without coordinates keep NaN coordinates.
 
@@ -466,6 +464,10 @@ def _from_rdkit(molecule):
     """Use AtomWorks conversion, retaining all conformers and any existing chain IDs."""
     from atomworks.io.tools.rdkit import atom_array_from_rdkit
 
+    if molecule.GetNumAtoms() == 0:
+        raise ValueError(
+            "AtomWorks cannot materialize an empty model. Filter empty structures before preparing storage."
+        )
     atoms = atom_array_from_rdkit(molecule, remove_hydrogens=False)
     atoms.chain_id[atoms.chain_id == ""] = "A"
     if molecule.GetNumConformers() <= 1:
@@ -531,6 +533,14 @@ def _decompress(data: bytes) -> bytes:
         return gzip.decompress(data)
     if data[:3] == b"BZh":
         return bz2.decompress(data)
+    if data[:6] == b"\xfd7zXZ\x00":
+        return lzma.decompress(data)
+    if data[:4] == b"\x04\x22\x4d\x18":
+        if not config.LZ4_AVAILABLE:
+            raise ImportError("To read lz4-compressed structure files, please install 'lz4'.")
+        import lz4.frame
+
+        return lz4.frame.decompress(data)
     if data[:4] == b"\x28\xb5\x2f\xfd":
         if not config.ZSTANDARD_AVAILABLE:
             raise ImportError("To read zstd-compressed structure files, please install 'zstandard'.")
@@ -564,11 +574,12 @@ def _detect_format(data: bytes, path: Optional[str]) -> str:
     """`file_type` of atomworks (`cif`, `bcif`, `pdb`) or `mol` / `mol2`, from the extension, else the content."""
     if path:
         name = _source_filename(path).lower()
-        for ext in _COMPRESSION_EXTENSIONS:
-            name = name.removesuffix(ext)
-        for ext, file_type in _FILE_TYPE_BY_EXTENSION.items():
-            if name.endswith(ext):
-                return file_type
+        root, ext = os.path.splitext(name)
+        if ext.lstrip(".") in SINGLE_FILE_COMPRESSION_EXTENSION_TO_PROTOCOL:
+            name = root
+        file_type = _FILE_TYPE_BY_EXTENSION.get(os.path.splitext(name)[1])
+        if file_type is not None:
+            return file_type
     if _is_bcif(data):
         return "bcif"
     for line in data[:4096].splitlines():

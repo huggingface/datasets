@@ -156,9 +156,7 @@ BENCHMARKS_REQUIRE = [
 
 TESTS_REQUIRE = [
     # atomic structure reading and decoding, plus RDKit/ASE inputs exercised by the feature tests
-    "atomworks>=3.1.2; python_version >= '3.12'",
-    "rdkit",
-    "ase",
+    "atomworks[ase]>=3.1.2; python_version >= '3.12'",
     # fix pip install issues for windows
     "numba>=0.56.4; python_version < '3.14'",  # to get recent versions of llvmlite for windows ci, not available on 3.14
     # test dependencies
