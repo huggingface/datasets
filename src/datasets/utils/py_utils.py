@@ -25,9 +25,11 @@ import re
 import types
 import warnings
 from collections.abc import Iterable
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
-from queue import Empty
+from operator import methodcaller
+from queue import Empty, Queue
 from shutil import disk_usage
 from typing import Any, Callable, Optional, TypeVar, Union
 
@@ -592,26 +594,40 @@ def _get_pool_pid(pool: Union[multiprocessing.pool.Pool, multiprocess.pool.Pool]
 
 
 def iflatmap_unordered(
-    pool: Union[multiprocessing.pool.Pool, multiprocess.pool.Pool],
+    pool: Union[multiprocessing.pool.Pool, multiprocess.pool.Pool, ThreadPoolExecutor],
     func: Callable[..., Iterable[Y]],
     *,
     kwargs_iterable: Iterable[dict],
 ) -> Iterable[Y]:
-    initial_pool_pid = _get_pool_pid(pool)
+    """Run the generators `func(**kwargs)` in the processes or threads of `pool` and yield their items as they come.
+
+    With a `ThreadPoolExecutor`, the iteration stops as soon as a generator raises, the jobs that haven't started
+    are cancelled, and the error is raised once the running ones are done.
+    """
+    in_threads = isinstance(pool, ThreadPoolExecutor)
+    is_ready = methodcaller("done" if in_threads else "ready")
+    initial_pool_pid = None if in_threads else _get_pool_pid(pool)
     pool_changed = False
-    with pool._ctx.Manager() as manager:
-        queue = manager.Queue()
-        async_results = [
-            pool.apply_async(_write_generator_to_queue, (queue, func, kwargs)) for kwargs in kwargs_iterable
-        ]
+    with nullcontext() if in_threads else pool._ctx.Manager() as manager:
+        queue = Queue() if in_threads else manager.Queue()
+        if in_threads:
+            async_results = [pool.submit(_write_generator_to_queue, queue, func, kwargs) for kwargs in kwargs_iterable]
+        else:
+            async_results = [
+                pool.apply_async(_write_generator_to_queue, (queue, func, kwargs)) for kwargs in kwargs_iterable
+            ]
         try:
             while True:
                 try:
                     yield queue.get(timeout=0.05)
                 except Empty:
-                    if all(async_result.ready() for async_result in async_results) and queue.empty():
+                    if all(is_ready(async_result) for async_result in async_results) and queue.empty():
                         break
-                if _get_pool_pid(pool) != initial_pool_pid:
+                if in_threads:
+                    if any(future.done() and future.exception() is not None for future in async_results):
+                        # don't wait for the other jobs to raise the error
+                        break
+                elif _get_pool_pid(pool) != initial_pool_pid:
                     pool_changed = True
                     # One of the subprocesses has died. We should not wait forever.
                     raise RuntimeError(
@@ -619,7 +635,12 @@ def iflatmap_unordered(
                         "To debug the error, disable multiprocessing."
                     )
         finally:
-            if not pool_changed:
+            if in_threads:
+                for future in async_results:
+                    future.cancel()  # only cancels the jobs that haven't started
+                # we get the result in case there's an error to raise
+                [future.result() for future in async_results if not future.cancelled()]
+            elif not pool_changed:
                 # we get the result in case there's an error to raise
                 [async_result.get(timeout=0.05) for async_result in async_results]
 
