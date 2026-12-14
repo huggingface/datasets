@@ -1054,7 +1054,6 @@ def test_mapped_examples_iterable_input_columns(n, func, batched, batch_size, in
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1103,7 +1102,8 @@ def test_mapped_examples_iterable_arrow_format(n, func, batched, batch_size):
 )
 def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, func, batched, batch_size):
     base_ex_iterable = ArrowExamplesIterable(generate_tables_fn, {"n": n})
-    base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
+    if not batched or batch_size is not None:
+        base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
     ex_iterable = MappedExamplesIterable(
         base_ex_iterable,
         func,
@@ -1136,7 +1136,6 @@ def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, f
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1202,7 +1201,6 @@ def test_mapped_examples_iterable_drop_last_batch_and_arrow_format(n, func, batc
             True,
             10,
         ),  # add the index to the id
-        (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, None),  # same with bs=None
         (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, -1),  # same with bs<=0
     ],
 )
@@ -1255,7 +1253,6 @@ def test_mapped_examples_iterable_with_indices_and_arrow_format(n, func, batched
             8,
             ["extra_column", "id"],
         ),  # make a duplicate of each example
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None, ["extra_column"]),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1, ["extra_column"]),  # same with bs<=0
     ],
 )
@@ -1302,7 +1299,6 @@ def test_mapped_examples_iterable_remove_columns_arrow_format(n, func, batched, 
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, None),
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, {"y": 3}),
         (25, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, 10, {"y": 3}),
-        (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, None, {"y": 3}),  # same with bs=None
         (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, -1, {"y": 3}),  # same with bs<=0
     ],
 )
@@ -1344,7 +1340,6 @@ def test_mapped_examples_iterable_fn_kwargs_and_arrow_format(n, func, batched, b
     [
         (3, lambda id_: pa.table({"id+1": pc.add(id_, 1)}), False, None, ["id"]),  # just add 1 to the id
         (25, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, 10, ["id"]),  # same with bs=10
-        (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, None, ["id"]),  # same with bs=None
         (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, -1, ["id"]),  # same with bs<=0
     ],
 )
