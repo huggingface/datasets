@@ -3004,8 +3004,10 @@ class IterableDataset(DatasetInfoMixin):
         return self.num_shards
 
     def _iter_pytorch(self):
-        # _prepare_ex_iterable_for_iteration() consumes the loaded state, but the worker's shards need it too
+        # The state was saved by this worker, so it only fits the ex_iterable once it is split between workers below.
+        # Keep it out of _prepare_ex_iterable_for_iteration(), where it doesn't match the shards (e.g. after shuffle()).
         starting_state_dict = self._starting_state_dict
+        self._starting_state_dict = None
         ex_iterable = self._prepare_ex_iterable_for_iteration()
         # Fix for fsspec when using multiprocess to avoid hanging in the ML training loop. (only required for fsspec >= 0.9.0)
         # See https://github.com/fsspec/gcsfs/issues/379
