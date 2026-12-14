@@ -510,7 +510,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
         ex_iterable: _BaseExamplesIterable,
-        batch_size: Optional[int],
+        batch_size: int,
         drop_last_batch: bool = False,
         force_convert_to_arrow: bool = False,
     ):
@@ -558,7 +558,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
             raise RuntimeError(
                 "_iter_arrow is not available in RebatchedArrowExamplesIterable, use an examples iterable that implements _iter_arrow() or pass force_convert_to_arrow=True"
             )
-        if self.batch_size is None or self.batch_size <= 0:
+        if self.batch_size <= 0:
             if self._state_dict and self._state_dict["batch_idx"] > 0:
                 return
             all_pa_table = pa.concat_tables([pa_table for _, pa_table in iterator])
@@ -1523,7 +1523,9 @@ class MappedExamplesIterable(_BaseExamplesIterable):
         # sanity checks
         if formatting and formatting.is_table:
             # batch_size should match for iter_arrow
-            if not isinstance(ex_iterable, RebatchedArrowExamplesIterable):
+            if batched and batch_size is None:
+                pass
+            elif not isinstance(ex_iterable, RebatchedArrowExamplesIterable):
                 raise ValueError(
                     f"The {formatting.format_type.capitalize()}-formatted {type(self).__name__} has underlying iterable "
                     f"that is a {type(ex_iterable).__name__} instead of a RebatchedArrowExamplesIterable."
@@ -3004,8 +3006,10 @@ class IterableDataset(DatasetInfoMixin):
         return self.num_shards
 
     def _iter_pytorch(self):
-        # _prepare_ex_iterable_for_iteration() consumes the loaded state, but the worker's shards need it too
+        # The state was saved by this worker, so it only fits the ex_iterable once it is split between workers below.
+        # Keep it out of _prepare_ex_iterable_for_iteration(), where it doesn't match the shards (e.g. after shuffle()).
         starting_state_dict = self._starting_state_dict
+        self._starting_state_dict = None
         ex_iterable = self._prepare_ex_iterable_for_iteration()
         # Fix for fsspec when using multiprocess to avoid hanging in the ML training loop. (only required for fsspec >= 0.9.0)
         # See https://github.com/fsspec/gcsfs/issues/379
@@ -3935,16 +3939,17 @@ class IterableDataset(DatasetInfoMixin):
             )
             ex_iterable = RebatchedArrowExamplesIterable(
                 ex_iterable,
-                batch_size=batch_size if batched else 1,
+                batch_size=batch_size if batched and batch_size is not None else 1,
                 drop_last_batch=drop_last_batch,
                 force_convert_to_arrow=True,
             )
         else:
             if self._ex_iterable.iter_arrow:
                 if self._formatting or input_features:
-                    ex_iterable = RebatchedArrowExamplesIterable(
-                        self._ex_iterable, batch_size=batch_size if batched else 1, drop_last_batch=drop_last_batch
-                    )
+                    if not batched or batch_size is not None:
+                        ex_iterable = RebatchedArrowExamplesIterable(
+                            self._ex_iterable, batch_size=batch_size if batched else 1, drop_last_batch=drop_last_batch
+                        )
             if self._formatting or input_features:
                 # apply formatting after iter_arrow to avoid re-encoding the examples
                 ex_iterable = FormattedExamplesIterable(
@@ -4047,7 +4052,9 @@ class IterableDataset(DatasetInfoMixin):
                 token_per_repo_id=self._token_per_repo_id,
             )
             ex_iterable = RebatchedArrowExamplesIterable(
-                ex_iterable, batch_size=batch_size if batched else 1, force_convert_to_arrow=True
+                ex_iterable,
+                batch_size=batch_size if batched and batch_size is not None else 1,
+                force_convert_to_arrow=True,
             )
         elif self._info.features or self._formatting:
             if ex_iterable.iter_arrow:
@@ -4056,7 +4063,8 @@ class IterableDataset(DatasetInfoMixin):
                 # a table in full while emitting examples one at a time, so state_dict()
                 # records the shard position at the table end and resume skips every unemitted
                 # row of that table (mirrors `map`, see #8147).
-                ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size if batched else 1)
+                if not batched or batch_size is not None:
+                    ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size if batched else 1)
             ex_iterable = FormattedExamplesIterable(
                 ex_iterable,
                 formatting=self._formatting,
@@ -4857,10 +4865,7 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._formatting and (self._ex_iterable.iter_arrow is not None or self._formatting.is_table):
-            # Batch in arrow when the underlying iterable is arrow-backed (or the output format is a table).
-            # This avoids converting arrow tables to Python examples only to transpose them back, and matches
-            # both `IterableDataset.iter(batch_size=...)` and map-style `Dataset.batch()`.
+        if self._ex_iterable.iter_arrow is not None:
             return (
                 self.with_format("arrow")
                 .map(
@@ -4870,7 +4875,7 @@ class IterableDataset(DatasetInfoMixin):
                     drop_last_batch=drop_last_batch,
                     features=features,
                 )
-                .with_format(self._formatting.format_type)
+                .with_format(self._formatting.format_type if self._formatting else None)
             )
         return self.map(
             _batch_fn, batched=True, batch_size=batch_size, drop_last_batch=drop_last_batch, features=features
@@ -5348,6 +5353,7 @@ class IterableDataset(DatasetInfoMixin):
         num_shards: Optional[int],
         embed_external_files: bool,
         num_proc: Optional[int],
+        num_threads: Optional[int] = None,
     ) -> tuple[list[CommitOperationAdd], list[str], Features, SplitInfo, int]:
         """Pushes the dataset shards as Parquet files to the hub.
 
@@ -5413,6 +5419,15 @@ class IterableDataset(DatasetInfoMixin):
             )
             num_proc = self.num_shards if self.num_shards > 1 else None
             num_jobs = self.num_shards
+        num_threads = config.PUSH_TO_HUB_NUM_THREADS if num_threads is None else num_threads
+        if num_proc is None or num_proc < 1:
+            # One job per output shard, or per input shard if there are more output shards. Each job handles
+            # whole input shards, and the shards are the same as without threads.
+            num_threads = min(num_threads, num_shards, self.num_shards)
+            if num_threads > 1:
+                num_jobs = min(num_shards, self.num_shards)
+        else:
+            num_threads = 0
 
         kwargs_iterable = [
             {
@@ -5432,15 +5447,18 @@ class IterableDataset(DatasetInfoMixin):
         ]
         desc = "Uploading the dataset shards"
         desc += f" (num_proc={num_proc})" if num_proc is not None and num_proc >= 1 else ""
+        desc += f" (num_threads={num_threads})" if num_threads > 1 else ""
         pbar = hf_tqdm(
             unit=" shards",
             total=num_shards,
             desc=desc,
         )
         with (
-            contextlib.nullcontext()
-            if num_proc is None or num_proc < 1
-            else mp.get_context("spawn").Pool(num_proc) as pool
+            mp.get_context("spawn").Pool(num_proc)
+            if num_proc is not None and num_proc >= 1
+            else concurrent.futures.ThreadPoolExecutor(num_threads)
+            if num_threads > 1
+            else contextlib.nullcontext() as pool
         ):
             update_stream = (
                 IterableDataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
@@ -5461,7 +5479,8 @@ class IterableDataset(DatasetInfoMixin):
                     dataset_nbytes += job_dataset_nbytes
                     num_examples += job_num_examples
                     features = job_features
-            if pool is not None:
+            if num_proc is not None and num_proc >= 1:
+                # the threads of a ThreadPoolExecutor are joined when exiting the context manager
                 pool.close()
                 pool.join()
 
@@ -5486,6 +5505,7 @@ class IterableDataset(DatasetInfoMixin):
         num_shards: Optional[int] = None,
         embed_external_files: bool = True,
         num_proc: Optional[int] = None,
+        num_threads: Optional[int] = None,
     ) -> CommitInfo:
         """Pushes the dataset to the hub as a Parquet dataset.
         The dataset is pushed using HTTP requests and does not need to have neither git or git-lfs installed.
@@ -5544,6 +5564,14 @@ class IterableDataset(DatasetInfoMixin):
                 This is helpful if the dataset is made of many samples and transformations.
                 I uses "spawn" context to work with hf_xet, the rust client for fast uploads to HF.
                 Multiprocessing is disabled by default.
+
+            num_threads (`int`, *optional*, defaults to `None`):
+                Number of threads converting the shards to Parquet and uploading them, when `num_proc` isn't set.
+                Each thread handles one shard at a time, so at most `num_threads` shards are on disk at once.
+                Defaults to 5, like the uploads of `huggingface_hub`. Set it to 0 or 1 to convert and upload
+                the shards one after the other.
+
+                <Added version="5.3.0"/>
 
         Return:
             huggingface_hub.CommitInfo
@@ -5629,6 +5657,7 @@ class IterableDataset(DatasetInfoMixin):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
         else:
             try:
@@ -5661,6 +5690,7 @@ class IterableDataset(DatasetInfoMixin):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
 
 
