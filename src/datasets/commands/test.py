@@ -142,6 +142,7 @@ class TestCommand(BaseDatasetsCLICommand):
                         **module.builder_kwargs,
                     )
 
+        all_infos = DatasetInfosDict()
         for j, builder in enumerate(get_builders()):
             print(f"Testing builder '{builder.config.name}' ({j + 1}/{n_builders})")
             builder._record_checksums = os.path.exists(
@@ -162,10 +163,13 @@ class TestCommand(BaseDatasetsCLICommand):
             # The dataset_infos are saved in the YAML part of the README.md
             # This is to allow the user to upload them on HF afterwards.
             if self._save_infos:
-                save_infos_dir = os.path.basename(path) if not os.path.isdir(path) else path
-                os.makedirs(save_infos_dir, exist_ok=True)
-                DatasetInfosDict(**{builder.config.name: builder.info}).write_to_directory(save_infos_dir)
-                print(f"Dataset card saved at {os.path.join(save_infos_dir, datasets.config.REPOCARD_FILENAME)}")
+                if self._all_configs:
+                    all_infos[builder.config.name] = builder.info
+                else:
+                    save_infos_dir = os.path.basename(path) if not os.path.isdir(path) else path
+                    os.makedirs(save_infos_dir, exist_ok=True)
+                    DatasetInfosDict(**{builder.config.name: builder.info}).write_to_directory(save_infos_dir)
+                    print(f"Dataset card saved at {os.path.join(save_infos_dir, datasets.config.REPOCARD_FILENAME)}")
 
             # If clear_cache=True, the download folder and the dataset builder cache directory are deleted
             if self._clear_cache:
@@ -176,5 +180,11 @@ class TestCommand(BaseDatasetsCLICommand):
                 if os.path.isdir(download_dir):
                     logger.warning(f"Clearing cache at {download_dir}")
                     rmtree(download_dir)
+
+        if self._save_infos and self._all_configs and all_infos:
+            save_infos_dir = os.path.basename(path) if not os.path.isdir(path) else path
+            os.makedirs(save_infos_dir, exist_ok=True)
+            all_infos.write_to_directory(save_infos_dir, overwrite=True)
+            print(f"Dataset card saved at {os.path.join(save_infos_dir, datasets.config.REPOCARD_FILENAME)}")
 
         print("Test successful.")
