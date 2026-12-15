@@ -5643,6 +5643,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         for json_field_path in json_field_paths:
             col, *json_field_subpath = json_field_path
             if col in df.columns:
+                if not json_field_subpath and isinstance(df[col].dtype, pd.CategoricalDtype):
+                    continue
                 df[col] = df[col].apply(partial(json_encode_field, json_field_path=json_field_subpath))
         return df
 

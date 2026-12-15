@@ -3717,6 +3717,12 @@ class MiscellaneousDatasetTest(TestCase):
         info_ds = Dataset.from_pandas(df_mixed, info=DatasetInfo(features=Features({"arguments": Json()})))
         assert info_ds[:]["arguments"] == mixed_values
 
+        ds_cat = Dataset.from_dict({"v": ["one", "two", "one", None]}, features=Features({"v": Json()}))
+        df_cat = ds_cat.to_pandas().astype({"v": "category"})
+        reimported_cat = Dataset.from_pandas(df_cat, features=ds_cat.features)
+        assert reimported_cat[:] == ds_cat[:]
+        assert reimported_cat.data["v"].combine_chunks().null_count == 1
+
     def test_from_pandas_nested_json_round_trip(self):
         # Regression test: nested List(Json()) and dict-with-Json() columns round-trip through pandas.
         list_values = [[{"v": None}, {}], [{"v": [1, 2]}, {"v": "007"}], None]
