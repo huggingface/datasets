@@ -1,6 +1,8 @@
+import math
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
 
@@ -24,25 +26,31 @@ def ujson_loads(*args, **kwargs):
         return pd.io.json.loads(*args, **kwargs)
 
 
+def _is_missing(value: Any) -> bool:
+    return value is None or value is pd.NA or (isinstance(value, (float, np.floating)) and math.isnan(value))
+
+
 def json_encode_field(example: Any, json_field_path: list[str]) -> Any:
     if json_field_path:
         field, *json_field_path = json_field_path
-        if example is None:
+        if _is_missing(example):
             return None
         elif field == 0:
             return [json_encode_field(x, json_field_path) for x in example]
         else:
             return {**example, field: json_encode_field(example.get(field), json_field_path)}
-    elif example is None:
+    elif _is_missing(example):
         # keep missing values as real nulls instead of the JSON string "null"
         return None
-    else:
+    elif isinstance(example, str):
         try:
             ujson_loads(example)
         except Exception:
             return ujson_dumps(example)
         else:
             return example
+    else:
+        return ujson_dumps(example)
 
 
 def json_decode_field(example: Any, json_field_path: str) -> Any:
