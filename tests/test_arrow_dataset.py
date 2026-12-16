@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import pickle
+import posixpath
 import re
 import signal
 import sys
@@ -34,15 +35,22 @@ from datasets.dataset_dict import DatasetDict
 from datasets.features import (
     Array2D,
     Array3D,
+    Audio,
+    BioSequence,
+    BioStructure,
     ClassLabel,
     Features,
     Image,
     Json,
     LargeList,
     List,
+    Mesh,
+    Nifti,
+    Pdf,
     Translation,
     TranslationVariableLanguages,
     Value,
+    Video,
 )
 from datasets.info import DatasetInfo
 from datasets.iterable_dataset import IterableDataset
@@ -1014,6 +1022,39 @@ class BaseDatasetTest(TestCase):
                         )
                         self.assertNotEqual(dset._fingerprint, fingerprint)
                         assert_arrow_metadata_are_synced_with_dataset_features(dset)
+
+    def test_flatten_formatted(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with Dataset.from_dict(
+                {"meta": [{"score": 1}, {"score": 2}], "label": ["a", "b"], "meta.extra": [3, 4]}
+            ) as dset:
+                with self._to(in_memory, tmp_dir, dset) as dset:
+                    dset.set_format("numpy", columns=["meta"], dtype=np.int32)
+                    with dset.flatten() as flattened:
+                        batch = flattened[:]
+                        self.assertEqual(set(batch), {"meta.score"})
+                        self.assertIsInstance(batch["meta.score"], np.ndarray)
+                        self.assertEqual(batch["meta.score"].dtype, np.int32)
+                        npt.assert_array_equal(batch["meta.score"], [1, 2])
+                    self.assertEqual(set(dset[:]), {"meta"})
+
+    def test_flatten_unformatted_struct(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with Dataset.from_dict({"meta": [{"score": 1}, {"score": 2}], "label": [10, 20]}) as dset:
+                with self._to(in_memory, tmp_dir, dset) as dset:
+                    for output_all_columns in [False, True]:
+                        dset.set_format(
+                            "numpy", columns=["label"], dtype=np.int32, output_all_columns=output_all_columns
+                        )
+                        with self.subTest(output_all_columns=output_all_columns), dset.flatten() as flattened:
+                            batch = flattened[:]
+                            npt.assert_array_equal(batch["label"], [10, 20])
+                            self.assertEqual(batch["label"].dtype, np.int32)
+                            if output_all_columns:
+                                self.assertEqual(set(batch), {"label", "meta.score"})
+                                self.assertEqual(batch["meta.score"], [1, 2])
+                            else:
+                                self.assertEqual(set(batch), {"label"})
 
     @require_pil
     def test_flatten_complex_image(self, in_memory):
@@ -4845,6 +4886,16 @@ class StratifiedTest(TestCase):
             assert len(d1["test"]["text"]) == test_size
 
 
+@pytest.mark.parametrize("feature_cls", [BioSequence, BioStructure, Image, Mesh, Nifti, Pdf, Video])
+def test_dataset_estimate_nbytes_counts_external_files(feature_cls, tmp_path):
+    # the size of files referenced by path decides the number of shards and the row group size in push_to_hub,
+    # so it must be counted for every feature whose files get embedded
+    path = tmp_path / "file.bin"
+    path.write_bytes(b"0" * 100_000)
+    ds = Dataset.from_dict({"x": [{"bytes": None, "path": str(path)}] * 10}, features=Features({"x": feature_cls()}))
+    assert ds._estimate_nbytes() > 0.9 * 10 * 100_000
+
+
 def test_dataset_estimate_nbytes(image_file):
     ds = Dataset.from_dict({"a": ["0" * 100] * 100})
     assert 0.9 * ds._estimate_nbytes() < 100 * 100, "must be smaller than full dataset size"
@@ -5468,3 +5519,93 @@ def test_dataset_push_to_hub_uploads_every_row_with_num_proc(offline_parquet_upl
     if num_shards == 1:
         # a single shard is written without starting a pool of processes
         assert not mp.get_context.return_value.Pool.called
+
+
+def _push_parquet_shards_with_threads(dataset, num_shards, num_threads, embed_external_files=False):
+    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+
+    return dataset._push_parquet_shards_to_hub(
+        resolved_output_path=HfFileSystemResolvedRepositoryPath(
+            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
+        ),
+        data_dir="data",
+        split="train",
+        token=None,
+        create_pr=False,
+        max_shard_size=None,
+        num_shards=num_shards,
+        embed_external_files=embed_external_files,
+        num_proc=None,
+        num_threads=num_threads,
+    )
+
+
+@pytest.mark.parametrize("num_shards", [1, 3, 8])
+def test_dataset_push_to_hub_with_threads_uploads_the_same_shards(recorded_parquet_uploads, num_shards):
+    dataset = Dataset.from_dict({"id": list(range(20)), "text": [str(i) * i for i in range(20)]})
+    uploads, max_concurrent = {}, {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        recorded_parquet_uploads.max_concurrent = 0
+        additions, _, _, split_info, _ = _push_parquet_shards_with_threads(dataset, num_shards, num_threads)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+        max_concurrent[num_threads] = recorded_parquet_uploads.max_concurrent
+        assert sorted(addition.path_in_repo for addition in additions) == sorted(uploads[num_threads])
+        assert split_info.num_examples == 20
+    assert sorted(uploads[0]) == [f"data/train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
+    assert uploads[3] == uploads[0]
+    assert max_concurrent[0] == 1
+    assert max_concurrent[3] == min(3, num_shards)
+
+
+def test_dataset_push_to_hub_uses_threads_by_default(recorded_parquet_uploads):
+    dataset = Dataset.from_dict({"id": list(range(20))})
+    _push_parquet_shards_with_threads(dataset, num_shards=8, num_threads=None)
+    assert len(recorded_parquet_uploads.files) == 8
+    assert recorded_parquet_uploads.max_concurrent == datasets.config.PUSH_TO_HUB_NUM_THREADS
+
+
+def test_dataset_push_to_hub_with_threads_stops_after_an_upload_error(recorded_parquet_uploads):
+    recorded_parquet_uploads.fail_on = "data/train-00000-of-00020.parquet"
+    dataset = Dataset.from_dict({"id": list(range(20))})
+    with pytest.raises(RuntimeError, match="train-00000-of-00020.parquet failed"):
+        _push_parquet_shards_with_threads(dataset, num_shards=20, num_threads=2)
+    # the other thread finishes its current shard, and the remaining shards aren't uploaded
+    assert len(recorded_parquet_uploads.files) < 19
+
+
+def test_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_parquet_uploads, tmp_path):
+    data_dir = Path(__file__).parent / "features" / "data"
+    image_files = [data_dir / "test_image_rgb.jpg", data_dir / "test_image_rgba.png"]
+    audio_files = [
+        data_dir / "test_audio_44100.wav",
+        data_dir / "test_audio_16000.mp3",
+        data_dir / "test_audio_44100.mp3",
+    ]
+    num_rows = 6
+    features = Features({"image": Image(), "audio": Audio()})
+    dataset = Dataset.from_dict(
+        {
+            "image": [str(image_files[i % len(image_files)]) for i in range(num_rows)],
+            "audio": [str(audio_files[i % len(audio_files)]) for i in range(num_rows)],
+        }
+    ).cast(features)  # casting the paths doesn't need Pillow or torchcodec, unlike encoding them
+    uploads = {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        _push_parquet_shards_with_threads(dataset, num_shards=3, num_threads=num_threads, embed_external_files=True)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+    assert uploads[3] == uploads[0]
+
+    # load the uploaded shards back: each row has the bytes of its own image and audio file
+    paths = []
+    for path_in_repo, content in sorted(uploads[3].items()):
+        paths.append(tmp_path / posixpath.basename(path_in_repo))
+        paths[-1].write_bytes(content)
+    reloaded = Dataset.from_parquet([str(path) for path in paths], cache_dir=str(tmp_path / "cache"))
+    assert reloaded.features == features
+    reloaded = reloaded.cast(Features({"image": Image(decode=False), "audio": Audio(decode=False)}))
+    for i, row in enumerate(reloaded):
+        image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
+        assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
+        assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
