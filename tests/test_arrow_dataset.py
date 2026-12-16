@@ -3697,6 +3697,20 @@ class MiscellaneousDatasetTest(TestCase):
         assert mapped.features == Features({"messages": List(Json())})
         assert mapped["messages"] == [[{"role": "user", "content": "new"}]] * 2
 
+    def test_map_numpy_object_array_over_nested_list_of_json_column_is_preserved(self):
+        # Regression test (review of #9333): the List(Json) guard must not reject an
+        # object-dtype numpy array of JSON values at a nested list path. It is stored
+        # as List(Json) with its values intact, exactly like a plain list.
+        test_dataset = Dataset.from_dict(
+            {"x": [{"ids": [{"id": 1}]}]}, features=Features({"x": {"ids": List(Json())}})
+        )
+
+        mapped = test_dataset.map(
+            lambda row: {"x": {"ids": np.array([{"id": 2}, {"id": "2"}], dtype=object)}}
+        )
+        assert mapped.features == Features({"x": {"ids": List(Json())}})
+        assert mapped["x"][0]["ids"] == [{"id": 2}, {"id": "2"}]
+
     def test_concatenate_mixed_memory_and_disk(self):
         data1, data2, data3 = {"id": [0, 1, 2]}, {"id": [3, 4, 5]}, {"id": [6, 7]}
         info1 = DatasetInfo(description="Dataset1")
