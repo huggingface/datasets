@@ -123,6 +123,10 @@ def _arrow_to_datasets_dtype(arrow_type: pa.DataType) -> str:
         return f"fixed_size_binary[{arrow_type.byte_width}]"
     elif pyarrow.types.is_dictionary(arrow_type):
         return _arrow_to_datasets_dtype(arrow_type.value_type)
+    elif getattr(arrow_type, "extension_name", None) == "arrow.uuid":
+        # datasets has no extension types, so expose the storage type of Arrow's canonical UUID
+        # extension type (fixed_size_binary[16]) instead of failing to map it.
+        return _arrow_to_datasets_dtype(arrow_type.storage_type)
     else:
         raise ValueError(f"Arrow type {arrow_type} does not have a datasets dtype equivalent.")
 

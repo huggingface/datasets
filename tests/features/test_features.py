@@ -966,6 +966,20 @@ def test_features_from_arrow_schema_list_data_type(list_dtype, scalar_dtype):
     assert schema == Features.from_arrow_schema(schema).arrow_schema
 
 
+def test_features_from_arrow_schema_uuid_extension_type():
+    # Arrow's canonical UUID extension type has no datasets equivalent, so it maps to its storage
+    # type, including when it is nested.
+    cases = [
+        (pa.uuid(), Value("fixed_size_binary[16]")),
+        (pa.list_(pa.uuid()), List(Value("fixed_size_binary[16]"))),
+        (pa.large_list(pa.uuid()), LargeList(Value("fixed_size_binary[16]"))),
+        (pa.struct([("id", pa.uuid())]), {"id": Value("fixed_size_binary[16]")}),
+    ]
+    for pa_type, feature in cases:
+        schema = pa.schema([("column_name", pa_type)])
+        assert Features.from_arrow_schema(schema) == Features({"column_name": feature})
+
+
 @pytest.mark.parametrize(
     "feature, other_feature",
     [
