@@ -32,10 +32,12 @@ def experimental(fn: Callable) -> Callable:
     ```
     """
 
+    name = getattr(fn, "__name__", type(fn).__name__)
+
     @wraps(fn)
     def _inner_fn(*args, **kwargs):
         warnings.warn(
-            (f"'{fn.__name__}' is experimental and might be subject to breaking changes in the future."),
+            (f"'{name}' is experimental and might be subject to breaking changes in the future."),
             UserWarning,
         )
         return fn(*args, **kwargs)
