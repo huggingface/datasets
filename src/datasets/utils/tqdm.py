@@ -40,9 +40,11 @@ Example:
     ```
 """
 
+import inspect
 import os
 import warnings
 
+from tqdm import std as tqdm_std
 from tqdm.auto import tqdm as old_tqdm
 
 from ..config import HF_DATASETS_DISABLE_PROGRESS_BARS
@@ -102,6 +104,13 @@ def are_progress_bars_disabled() -> bool:
     return _hf_datasets_progress_bars_disabled
 
 
+# Position of `disable` in tqdm's own signature: callers may pass it positionally, and adding it
+# as a keyword on top of that raises "got multiple values for argument 'disable'".
+_DISABLE_PARAM_POSITION = [
+    name for name in inspect.signature(tqdm_std.tqdm.__init__).parameters if name != "self"
+].index("disable")
+
+
 class tqdm(old_tqdm):
     """
     Class to override `disable` argument in case progress bars are globally disabled.
@@ -111,11 +120,26 @@ class tqdm(old_tqdm):
 
     def __init__(self, *args, **kwargs):
         if are_progress_bars_disabled():
-            kwargs["disable"] = True
-        elif kwargs.get("disable") is None and os.getenv("TQDM_POSITION") == "-1":
+            args, kwargs = self._with_disable(args, kwargs, True)
+        elif self._disable_value(args, kwargs) is None and os.getenv("TQDM_POSITION") == "-1":
             # Force-enable progress bars in cloud environments when disable=None
-            kwargs["disable"] = False
+            args, kwargs = self._with_disable(args, kwargs, False)
         super().__init__(*args, **kwargs)
+
+    @staticmethod
+    def _disable_value(args, kwargs):
+        if len(args) > _DISABLE_PARAM_POSITION:
+            return args[_DISABLE_PARAM_POSITION]
+        return kwargs.get("disable")
+
+    @staticmethod
+    def _with_disable(args, kwargs, value):
+        # Override in place when `disable` came positionally, so tqdm never receives it twice.
+        if len(args) > _DISABLE_PARAM_POSITION:
+            args = args[:_DISABLE_PARAM_POSITION] + (value,) + args[_DISABLE_PARAM_POSITION + 1 :]
+        else:
+            kwargs = {**kwargs, "disable": value}
+        return args, kwargs
 
     def __delattr__(self, attr: str) -> None:
         """Fix for https://github.com/huggingface/datasets/issues/6066"""
