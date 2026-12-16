@@ -94,6 +94,28 @@ class TestTqdmUtils(unittest.TestCase):
         self.assertEqual(captured.err, "")
 
     @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
+    def test_tqdm_disabled_with_positional_disable_argument(self) -> None:
+        """Test a positional `disable` is overridden in place instead of passed twice."""
+        disable_progress_bars()
+        for _ in tqdm(range(2), None, 2, True, None, None, 0.1, 10, None, None, False):
+            pass
+
+        captured = self.capsys.readouterr()
+        self.assertEqual(captured.out, "")
+        self.assertEqual(captured.err, "")
+
+    @patch.dict("os.environ", {"TQDM_POSITION": "-1"})
+    @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
+    def test_tqdm_positional_none_disable_is_forced_on_with_tqdm_position(self) -> None:
+        """Test the force-enable path also handles a positional `disable=None`."""
+        enable_progress_bars()
+        for _ in tqdm(range(10), None, 10, True, None, None, 0.1, 10, None, None, None):
+            pass
+
+        captured = self.capsys.readouterr()
+        self.assertIn("10/10", captured.err)
+
+    @patch("datasets.utils._tqdm.HF_DATASETS_DISABLE_PROGRESS_BARS", None)
     def test_tqdm_can_be_disabled_when_globally_enabled(self) -> None:
         """Test TQDM can still be locally disabled even when globally enabled."""
         enable_progress_bars()
