@@ -563,24 +563,23 @@ Many datasets have splits that can be processed simultaneously with [`DatasetDic
 
 ### Distributed usage
 
-When you use [`~Dataset.map`] in a distributed setting, you should also use [torch.distributed.barrier](https://pytorch.org/docs/stable/distributed?highlight=barrier#torch.distributed.barrier). This ensures the main process performs the mapping, while the other processes load the results, thereby avoiding duplicate work.
+Use [torch.distributed.barrier](https://pytorch.org/docs/stable/distributed?highlight=barrier#torch.distributed.barrier) to let rank 0 finish [`~Dataset.map`] before the other processes start. To avoid repeating the computation, all processes need access to the same cache file.
 
-The following example shows how you can use `torch.distributed.barrier` to synchronize the processes:
+This example assumes an initialized process group and a shared working directory. [`Dataset.from_dict`] creates an in-memory dataset, so specify `cache_file_name` explicitly. Use a new filename whenever the input data or mapping function changes to avoid reusing stale results.
 
 ```py
 >>> from datasets import Dataset
 >>> import torch.distributed
 
 >>> dataset1 = Dataset.from_dict({"a": [0, 1, 2]})
+>>> rank = torch.distributed.get_rank()
 
->>> if training_args.local_rank > 0:
-...     print("Waiting for main process to perform the mapping")
+>>> if rank != 0:
 ...     torch.distributed.barrier()
 
->>> dataset2 = dataset1.map(lambda x: {"a": x["a"] + 1})
+>>> dataset2 = dataset1.map(lambda x: {"a": x["a"] + 1}, cache_file_name="./cache/increment.arrow")
 
->>> if training_args.local_rank == 0:
-...     print("Loading results from main process")
+>>> if rank == 0:
 ...     torch.distributed.barrier()
 ```
 
