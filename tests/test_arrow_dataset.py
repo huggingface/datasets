@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import pickle
+import posixpath
 import re
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from datasets.dataset_dict import DatasetDict
 from datasets.features import (
     Array2D,
     Array3D,
+    Audio,
     BioSequence,
     BioStructure,
     ClassLabel,
@@ -5462,3 +5464,93 @@ def test_dataset_push_to_hub_uploads_every_row_with_num_proc(offline_parquet_upl
     if num_shards == 1:
         # a single shard is written without starting a pool of processes
         assert not mp.get_context.return_value.Pool.called
+
+
+def _push_parquet_shards_with_threads(dataset, num_shards, num_threads, embed_external_files=False):
+    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+
+    return dataset._push_parquet_shards_to_hub(
+        resolved_output_path=HfFileSystemResolvedRepositoryPath(
+            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
+        ),
+        data_dir="data",
+        split="train",
+        token=None,
+        create_pr=False,
+        max_shard_size=None,
+        num_shards=num_shards,
+        embed_external_files=embed_external_files,
+        num_proc=None,
+        num_threads=num_threads,
+    )
+
+
+@pytest.mark.parametrize("num_shards", [1, 3, 8])
+def test_dataset_push_to_hub_with_threads_uploads_the_same_shards(recorded_parquet_uploads, num_shards):
+    dataset = Dataset.from_dict({"id": list(range(20)), "text": [str(i) * i for i in range(20)]})
+    uploads, max_concurrent = {}, {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        recorded_parquet_uploads.max_concurrent = 0
+        additions, _, _, split_info, _ = _push_parquet_shards_with_threads(dataset, num_shards, num_threads)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+        max_concurrent[num_threads] = recorded_parquet_uploads.max_concurrent
+        assert sorted(addition.path_in_repo for addition in additions) == sorted(uploads[num_threads])
+        assert split_info.num_examples == 20
+    assert sorted(uploads[0]) == [f"data/train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
+    assert uploads[3] == uploads[0]
+    assert max_concurrent[0] == 1
+    assert max_concurrent[3] == min(3, num_shards)
+
+
+def test_dataset_push_to_hub_uses_threads_by_default(recorded_parquet_uploads):
+    dataset = Dataset.from_dict({"id": list(range(20))})
+    _push_parquet_shards_with_threads(dataset, num_shards=8, num_threads=None)
+    assert len(recorded_parquet_uploads.files) == 8
+    assert recorded_parquet_uploads.max_concurrent == datasets.config.PUSH_TO_HUB_NUM_THREADS
+
+
+def test_dataset_push_to_hub_with_threads_stops_after_an_upload_error(recorded_parquet_uploads):
+    recorded_parquet_uploads.fail_on = "data/train-00000-of-00020.parquet"
+    dataset = Dataset.from_dict({"id": list(range(20))})
+    with pytest.raises(RuntimeError, match="train-00000-of-00020.parquet failed"):
+        _push_parquet_shards_with_threads(dataset, num_shards=20, num_threads=2)
+    # the other thread finishes its current shard, and the remaining shards aren't uploaded
+    assert len(recorded_parquet_uploads.files) < 19
+
+
+def test_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_parquet_uploads, tmp_path):
+    data_dir = Path(__file__).parent / "features" / "data"
+    image_files = [data_dir / "test_image_rgb.jpg", data_dir / "test_image_rgba.png"]
+    audio_files = [
+        data_dir / "test_audio_44100.wav",
+        data_dir / "test_audio_16000.mp3",
+        data_dir / "test_audio_44100.mp3",
+    ]
+    num_rows = 6
+    features = Features({"image": Image(), "audio": Audio()})
+    dataset = Dataset.from_dict(
+        {
+            "image": [str(image_files[i % len(image_files)]) for i in range(num_rows)],
+            "audio": [str(audio_files[i % len(audio_files)]) for i in range(num_rows)],
+        }
+    ).cast(features)  # casting the paths doesn't need Pillow or torchcodec, unlike encoding them
+    uploads = {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        _push_parquet_shards_with_threads(dataset, num_shards=3, num_threads=num_threads, embed_external_files=True)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+    assert uploads[3] == uploads[0]
+
+    # load the uploaded shards back: each row has the bytes of its own image and audio file
+    paths = []
+    for path_in_repo, content in sorted(uploads[3].items()):
+        paths.append(tmp_path / posixpath.basename(path_in_repo))
+        paths[-1].write_bytes(content)
+    reloaded = Dataset.from_parquet([str(path) for path in paths], cache_dir=str(tmp_path / "cache"))
+    assert reloaded.features == features
+    reloaded = reloaded.cast(Features({"image": Image(decode=False), "audio": Audio(decode=False)}))
+    for i, row in enumerate(reloaded):
+        image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
+        assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
+        assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
