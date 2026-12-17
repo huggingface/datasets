@@ -1024,6 +1024,16 @@ def test_concatenation_table_drop(
     assert isinstance(table, ConcatenationTable)
 
 
+def test_concatenation_table_selection_order():
+    left = InMemoryTable(pa.table({"x": [1], "y": [2]}))
+    right = InMemoryTable(pa.table({"z": [3]}))
+    table = ConcatenationTable(pa.table({"x": [1], "y": [2], "z": [3]}), [[left, right]])
+    selected = table.select(["z", "y", "x"])
+    assert selected.column_names == ["z", "y", "x"]
+    assert [block.column_names for block in selected.blocks[0]] == [["y", "x"], ["z"]]
+    assert table.drop(["y", "z"]).column_names == ["x"]
+
+
 def test_concat_tables(arrow_file, in_memory_pa_table):
     t0 = in_memory_pa_table
     t1 = InMemoryTable(t0)
