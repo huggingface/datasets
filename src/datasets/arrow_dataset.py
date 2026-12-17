@@ -4143,7 +4143,10 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             shutil.move(tmp_file.name, cache_file_name)
             umask = os.umask(0o666)
             os.umask(umask)
-            os.chmod(cache_file_name, 0o666 & ~umask)
+            try:
+                os.chmod(cache_file_name, 0o666 & ~umask)
+            except PermissionError as e:
+                logger.debug("Could not chmod %s: %s", cache_file_name, e)
 
         if update_data:
             # Create new Dataset from buffer or file
@@ -4703,7 +4706,10 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             shutil.move(tmp_file.name, indices_cache_file_name)
             umask = os.umask(0o666)
             os.umask(umask)
-            os.chmod(indices_cache_file_name, 0o666 & ~umask)
+            try:
+                os.chmod(indices_cache_file_name, 0o666 & ~umask)
+            except PermissionError as e:
+                logger.debug("Could not chmod %s: %s", indices_cache_file_name, e)
 
         # Return new Dataset object
         if buf_writer is None:
