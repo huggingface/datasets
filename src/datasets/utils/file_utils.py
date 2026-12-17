@@ -1119,6 +1119,9 @@ class xPath(type(Path())):
         Returns:
             `bool`
         """
+        # Before Python 3.12, some pathlib methods create paths without calling __init__.
+        if download_config is None:
+            download_config = getattr(self, "download_config", None)
         return xexists(str(self), download_config=download_config)
 
     def is_file(self, download_config: Optional[DownloadConfig] = None):
@@ -1130,6 +1133,8 @@ class xPath(type(Path())):
         Returns:
             `bool`
         """
+        if download_config is None:
+            download_config = getattr(self, "download_config", None)
         return xisfile(str(self), download_config=download_config)
 
     def is_dir(self, download_config: Optional[DownloadConfig] = None):
@@ -1141,6 +1146,8 @@ class xPath(type(Path())):
         Returns:
             `bool`
         """
+        if download_config is None:
+            download_config = getattr(self, "download_config", None)
         return xisdir(str(self), download_config=download_config)
 
     def glob(self, pattern, download_config: Optional[DownloadConfig] = None):
