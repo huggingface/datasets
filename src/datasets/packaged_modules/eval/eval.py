@@ -67,7 +67,8 @@ class Eval(datasets.GeneratorBasedBuilder):
                     if isinstance(sample[field], dict):
                         sample[field] = json.dumps(sample[field])
                     if isinstance(sample[field], list):
-                        sample[field] = [json.dumps(x) for x in sample[field]]
+                        # keep strings as they are: json.dumps would add quotes around them
+                        sample[field] = [x if isinstance(x, str) else json.dumps(x) for x in sample[field]]
                 yield sample
 
     def _generate_shards(self, base_files, logs_files_iterables):
