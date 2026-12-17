@@ -3844,6 +3844,17 @@ def test_format_arrow(dataset: IterableDataset):
     assert next(iter(ds)) == {**next(iter(dataset)), "new_col": 0, "new_col_batched": 1}
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_format_arrow_preserves_class_label(filtered):
+    ds = Dataset.from_dict({"state": [0, 1, 1]}).to_iterable_dataset()
+    ds = ds.cast_column("state", ClassLabel(names=["open", "merged"]))
+    if filtered:
+        ds = ds.filter(lambda row: row["state"] == 1)
+
+    batch = next(ds.with_format("arrow").iter(batch_size=2))
+    assert Features.from_arrow_schema(batch.schema) == ds.features
+
+
 def test_format_pandas(dataset: IterableDataset):
     ds = dataset.with_format("pandas")
     assert isinstance(next(iter(ds)), pd.DataFrame)
