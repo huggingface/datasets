@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, Callable, Optional, Union
 
 import pandas as pd
@@ -158,10 +159,22 @@ class Csv(datasets.ArrowBasedBuilder):
         splits = []
         for split_name, extracted_files in extracted_data_files.items():
             files_iterables = [dl_manager.iter_files(extracted_file) for extracted_file in extracted_files]
+            # Streaming and multiprocessing can call _generate_tables separately for each file.
+            # Infer string columns once per split before distributing the files to workers.
+            string_dtypes = None
+            if self.config.features is None and len(files_iterables) > 1:
+                for file in chain.from_iterable(files_iterables):
+                    string_dtypes = self._first_chunk_string_dtypes(file)
+                    if string_dtypes is not None:
+                        break
             splits.append(
                 datasets.SplitGenerator(
                     name=split_name,
-                    gen_kwargs={"files_iterables": files_iterables, "base_files": base_data_files[split_name]},
+                    gen_kwargs={
+                        "files_iterables": files_iterables,
+                        "base_files": base_data_files[split_name],
+                        "string_dtypes": string_dtypes,
+                    },
                 )
             )
         return splits
@@ -177,10 +190,25 @@ class Csv(datasets.ArrowBasedBuilder):
                 pa_table = table_cast(pa_table, schema)
         return pa_table
 
-    def _generate_shards(self, base_files, files_iterables):
+    def _generate_shards(self, base_files, files_iterables, string_dtypes=None):
         yield from base_files
 
-    def _generate_tables(self, base_files, files_iterables):
+    def _first_chunk_string_dtypes(self, file):
+        # pandas infers the dtypes of each chunk separately, so a string column of the first chunk like "A12", "007"
+        # could be parsed as numbers in a later chunk, losing "007" -> 7 before the cast to the first chunk's schema
+        with pd.read_csv(file, iterator=True, **self.config.pd_read_csv_kwargs) as csv_file_reader:
+            first_chunk = next(csv_file_reader, None)
+        if first_chunk is None or first_chunk.empty:
+            return None
+        converters = self.config.converters or {}
+        string_dtypes = {
+            name: col_dtype
+            for name, col_dtype in first_chunk.dtypes.items()
+            if pd.api.types.is_string_dtype(col_dtype) and name not in converters
+        }
+        return string_dtypes
+
+    def _generate_tables(self, base_files, files_iterables, string_dtypes=None):
         schema = self.config.features.arrow_schema if self.config.features else None
         # dtype allows reading an int column as str
         dtype = (
@@ -189,12 +217,15 @@ class Csv(datasets.ArrowBasedBuilder):
                 for name, dtype, feature in zip(schema.names, schema.types, self.config.features.values())
             }
             if schema is not None
-            else None
+            else string_dtypes
         )
         for shard_idx, files_iterable in enumerate(files_iterables):
             for file in files_iterable:
-                csv_file_reader = pd.read_csv(file, iterator=True, dtype=dtype, **self.config.pd_read_csv_kwargs)
                 try:
+                    # Later files can contain only digits in a column that started as text.
+                    if dtype is None:
+                        dtype = self._first_chunk_string_dtypes(file)
+                    csv_file_reader = pd.read_csv(file, iterator=True, dtype=dtype, **self.config.pd_read_csv_kwargs)
                     for batch_idx, df in enumerate(csv_file_reader):
                         pa_table = pa.Table.from_pandas(df)
                         # Uncomment for debugging (will print the Arrow table size and elements)
