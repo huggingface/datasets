@@ -884,6 +884,28 @@ def test_iterable_dataset_vs_dataset_map(batched, batch_size, input_columns, rem
     assert all(x == y for x, y in zip(*r))
 
 
+@pytest.mark.parametrize("batch_size", [None, 0])
+def test_iterable_dataset_arrow_format_batched_map_and_filter_whole_dataset(batch_size):
+    ds = IterableDataset.from_generator(lambda: ({"text": x} for x in ["cat", "dog", "cat", "cat"])).with_format(
+        "arrow"
+    )
+
+    def deduplicate(batch):
+        return pa.table({"text": batch["text"].unique()})
+
+    mapped = ds.map(deduplicate, batched=True, batch_size=batch_size)
+    assert [row["text"] for row in mapped.with_format(None)] == ["cat", "dog"]
+
+    sizes = []
+
+    def keep_all(batch):
+        sizes.append(len(batch))
+        return [True] * len(batch)
+
+    list(ds.filter(keep_all, batched=True, batch_size=batch_size))
+    assert sizes == [4]
+
+
 def test_iterable_dataset_map_batched_shrink_without_all_columns_raises():
     # A batched function that shrinks the batch but does not re-emit every retained input column
     # used to silently produce misaligned/truncated rows instead of raising.
