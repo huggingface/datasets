@@ -2707,6 +2707,13 @@ class FormattedExamplesIterable(_BaseExamplesIterable):
                     pa_table = pa_table.append_column(column_name, col)
             if pa_table.schema != schema:
                 pa_table = cast_table_to_features(pa_table, self.features)
+            elif (
+                self.formatting
+                and self.formatting.format_type == "arrow"
+                and not pa_table.schema.equals(schema, check_metadata=True)
+            ):
+                # Features such as ClassLabel can change without changing the Arrow storage type.
+                pa_table = pa_table.replace_schema_metadata({**(pa_table.schema.metadata or {}), **schema.metadata})
             yield key, pa_table
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "FormattedExamplesIterable":
