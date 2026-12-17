@@ -121,9 +121,11 @@ class Lance(datasets.ArrowBasedBuilder, datasets.builder._CountableBuilderMixin)
         for split_name, files in data_files.items():
             protocol = files[0].split("://", 1)[0]
             storage_options = dict(dl_manager.download_config.storage_options.get(protocol, {}))
-            # lance doesn't allow "token": None for hf and expects a string
+            # lance doesn't allow "token": None for hf and expects a string, or no "token" for anonymous access
             if protocol == "hf" and storage_options.get("token") is None:
-                storage_options["token"] = get_token()
+                storage_options.pop("token", None)
+                if token := get_token():
+                    storage_options["token"] = token
 
             lance_dataset_uris = resolve_dataset_uris(files)
             if lance_dataset_uris:
