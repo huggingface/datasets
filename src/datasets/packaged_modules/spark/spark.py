@@ -1,5 +1,6 @@
 import os
 import posixpath
+import shutil
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -225,9 +226,11 @@ class Spark(datasets.DatasetBuilder):
                     names=["task_id", "num_examples", "num_bytes"],
                 )
             shard_id = 0
+            # Shard files this task writes, moved to their final location at the end when using a working_dir
+            shard_paths = [working_fpath.replace("SSSSS", f"{shard_id:05d}").replace("TTTTT", f"{task_id:05d}")]
             writer = writer_class(
                 features=features,
-                path=working_fpath.replace("SSSSS", f"{shard_id:05d}").replace("TTTTT", f"{task_id:05d}"),
+                path=shard_paths[-1],
                 writer_batch_size=writer_batch_size,
                 storage_options=storage_options,
                 embed_local_files=embed_local_files,
@@ -243,9 +246,12 @@ class Spark(datasets.DatasetBuilder):
                         names=["task_id", "num_examples", "num_bytes"],
                     )
                     shard_id += 1
+                    shard_paths.append(
+                        working_fpath.replace("SSSSS", f"{shard_id:05d}").replace("TTTTT", f"{task_id:05d}")
+                    )
                     writer = writer_class(
                         features=writer._features,
-                        path=working_fpath.replace("SSSSS", f"{shard_id:05d}").replace("TTTTT", f"{task_id:05d}"),
+                        path=shard_paths[-1],
                         writer_batch_size=writer_batch_size,
                         storage_options=storage_options,
                         embed_local_files=embed_local_files,
@@ -262,9 +268,10 @@ class Spark(datasets.DatasetBuilder):
                 )
 
             if working_fpath != fpath:
-                for file in os.listdir(os.path.dirname(working_fpath)):
-                    dest = os.path.join(os.path.dirname(fpath), os.path.basename(file))
-                    shutil.move(file, dest)
+                # Only move this task's own shards: other tasks may still be writing to the same working_dir
+                for shard_path in shard_paths:
+                    if os.path.exists(shard_path):
+                        shutil.move(shard_path, os.path.join(os.path.dirname(fpath), os.path.basename(shard_path)))
 
         stats = (
             self.df.mapInArrow(write_arrow, "task_id: long, num_examples: long, num_bytes: long")
