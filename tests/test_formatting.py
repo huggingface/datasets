@@ -748,7 +748,7 @@ class QueryTest(TestCase):
         # usage with step
         subtable = query_table(table, slice(None, None, 2))
         self.assertTableEqual(subtable, pa.Table.from_pydict({"a": _COL_A[::2], "b": _COL_B[::2], "c": _COL_C[::2]}))
-        # empty ouput but no errors
+        # empty output but no errors
         subtable = query_table(table, slice(-1, 0))  # usage with both negative and positive idx
         assert len(_COL_A[-1:0]) == 0
         self.assertTableEqual(subtable, pa_table.slice(0, 0))
@@ -827,7 +827,7 @@ class QueryTest(TestCase):
                 }
             ),
         )
-        # empty ouput but no errors
+        # empty output but no errors
         subtable = query_table(table, range(2, 1))
         assert len(np_A[range(2, 1)]) == 0
         self.assertTableEqual(subtable, pa.Table.from_batches([], schema=pa_table.schema))
@@ -898,7 +898,7 @@ class QueryTest(TestCase):
             subtable,
             pa.Table.from_pydict({"a": np_A[[0, -1, 1]], "b": np_B[[0, -1, 1]], "c": np_C[[0, -1, 1]].tolist()}),
         )
-        # empty ouput but no errors
+        # empty output but no errors
         subtable = query_table(table, [])
         assert len(np_A[[]]) == 0
         self.assertTableEqual(subtable, pa.Table.from_batches([], schema=pa_table.schema))
