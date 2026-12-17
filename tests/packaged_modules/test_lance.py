@@ -104,3 +104,41 @@ def test_load_lance_streaming_modes(lance_hf_dataset, streaming):
         items = list(ds)
     assert len(items) == 4
     assert all("id" in item for item in items)
+
+
+def test_hf_storage_options_fills_empty_token_for_anonymous_user(monkeypatch):
+    # Regression test for #9313: no HF_TOKEN means get_token() is None, and
+    # Lance rejects a None token for hf:// instead of treating it as anonymous.
+    import importlib
+
+    lance_module = importlib.import_module("datasets.packaged_modules.lance.lance")
+
+    monkeypatch.setattr(lance_module, "get_token", lambda: None)
+    assert lance_module._hf_storage_options({}, "hf") == {"token": ""}
+
+
+def test_hf_storage_options_uses_configured_token(monkeypatch):
+    import importlib
+
+    lance_module = importlib.import_module("datasets.packaged_modules.lance.lance")
+
+    monkeypatch.setattr(lance_module, "get_token", lambda: "hf_secret")
+    assert lance_module._hf_storage_options({}, "hf") == {"token": "hf_secret"}
+
+
+def test_hf_storage_options_keeps_an_explicit_token(monkeypatch):
+    import importlib
+
+    lance_module = importlib.import_module("datasets.packaged_modules.lance.lance")
+
+    monkeypatch.setattr(lance_module, "get_token", lambda: "ignored")
+    assert lance_module._hf_storage_options({"token": "explicit"}, "hf") == {"token": "explicit"}
+
+
+def test_non_hf_storage_options_are_untouched(monkeypatch):
+    import importlib
+
+    lance_module = importlib.import_module("datasets.packaged_modules.lance.lance")
+
+    monkeypatch.setattr(lance_module, "get_token", lambda: "ignored")
+    assert lance_module._hf_storage_options({}, "file") == {}
