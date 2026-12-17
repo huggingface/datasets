@@ -3673,6 +3673,76 @@ class MiscellaneousDatasetTest(TestCase):
         assert storage.null_count == 2
         assert test_dataset[:] == {"col": [None, None]}
 
+    def test_from_pandas_json_round_trip(self):
+        # Regression test: Dataset.from_pandas with Json() must preserve empty dicts and mixed
+        # value types without Arrow inferring a struct schema, and preserve None as a real Arrow null.
+        for values in (
+            [{"v": None}, {}],
+            [{"v": [1, 2]}, {"v": "007"}],
+            [{"a": 1}, None, {}, [1, 2], "hello", 42],
+        ):
+            ds = Dataset.from_dict({"arguments": values}, features=Features({"arguments": Json()}))
+            df = ds.to_pandas()
+            assert df["arguments"].tolist() == values
+            reimported = Dataset.from_pandas(df, features=ds.features)
+            assert reimported[:]["arguments"] == values
+
+        mixed_values = [{"a": 1}, None, {}, [1, 2], "hello", 42]
+        df_mixed = pd.DataFrame({"arguments": pd.Series(mixed_values, dtype=object)})
+        reimported_mixed = Dataset.from_pandas(df_mixed, features=Features({"arguments": Json()}))
+        assert isinstance(df_mixed["arguments"].iloc[0], dict)
+        storage = reimported_mixed.data["arguments"].combine_chunks()
+        assert storage.null_count == 1
+        assert storage.is_null().to_pylist() == [False, True, False, False, False, False]
+        assert reimported_mixed[:]["arguments"] == mixed_values
+
+        df_preencoded = pd.DataFrame({"arguments": ['{"v": null}', "{}", None]})
+        reimported_pre = Dataset.from_pandas(df_preencoded, features=Features({"arguments": Json()}))
+        assert reimported_pre.data["arguments"].combine_chunks().null_count == 1
+        assert reimported_pre[:]["arguments"] == [{"v": None}, {}, None]
+
+        df_indexed = pd.DataFrame(
+            {"arguments": [{"v": None}, {}]},
+            index=pd.Index(["r0", "r1"], name="row_id"),
+        )
+        indexed_features = Features({"arguments": Json(), "row_id": Value("string")})
+        reimported_indexed = Dataset.from_pandas(df_indexed, features=indexed_features, preserve_index=True)
+        assert reimported_indexed[:] == {"arguments": [{"v": None}, {}], "row_id": ["r0", "r1"]}
+
+        empty_df = pd.DataFrame({"arguments": []})
+        empty_ds = Dataset.from_pandas(empty_df, features=Features({"arguments": Json()}))
+        assert empty_ds[:] == {"arguments": []}
+        assert empty_ds.features == Features({"arguments": Json()})
+
+        info_ds = Dataset.from_pandas(df_mixed, info=DatasetInfo(features=Features({"arguments": Json()})))
+        assert info_ds[:]["arguments"] == mixed_values
+
+        ds_cat = Dataset.from_dict({"v": ["one", "two", "one", None]}, features=Features({"v": Json()}))
+        df_cat = ds_cat.to_pandas().astype({"v": "category"})
+        reimported_cat = Dataset.from_pandas(df_cat, features=ds_cat.features)
+        assert reimported_cat[:] == ds_cat[:]
+        assert reimported_cat.data["v"].combine_chunks().null_count == 1
+
+    def test_from_pandas_nested_json_round_trip(self):
+        # Regression test: nested List(Json()) and dict-with-Json() columns round-trip through pandas.
+        list_values = [[{"v": None}, {}], [{"v": [1, 2]}, {"v": "007"}], None]
+        ds_list = Dataset.from_dict({"col": list_values}, features=Features({"col": List(Json())}))
+        df_list = ds_list.to_pandas()
+        reimported_list = Dataset.from_pandas(df_list, features=ds_list.features)
+        assert reimported_list[:]["col"] == list_values
+
+        struct_values = [
+            {"args": {"v": None}, "name": "a"},
+            {"args": {}, "name": "b"},
+            {"args": {"v": [1, 2]}, "name": "c"},
+            {"args": {"v": "007"}, "name": "d"},
+        ]
+        struct_features = Features({"col": {"args": Json(), "name": Value("string")}})
+        ds_struct = Dataset.from_dict({"col": struct_values}, features=struct_features)
+        df_struct = ds_struct.to_pandas()
+        reimported_struct = Dataset.from_pandas(df_struct, features=ds_struct.features)
+        assert reimported_struct[:]["col"] == struct_values
+
     def test_concatenate_mixed_memory_and_disk(self):
         data1, data2, data3 = {"id": [0, 1, 2]}, {"id": [3, 4, 5]}, {"id": [6, 7]}
         info1 = DatasetInfo(description="Dataset1")
