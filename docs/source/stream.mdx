@@ -625,6 +625,6 @@ If you have a large dataset, you can save one file per shard, e.g.
 ```py
 >>> num_shards = dataset.num_shards
 >>> for index in range(num_shards):
-...     shard = dataset.shard(index, num_shards)
+...     shard = dataset.shard(num_shards=num_shards, index=index)
 ...     shard.to_parquet(f"path/of/my/dataset/data-{index:05d}.parquet")
 ```
