@@ -200,6 +200,8 @@ TESTS_REQUIRE = [
     "nibabel>=5.3.1",
     "trimesh>=4.10.0",
     "teich==0.3.8",
+    "mne-bids>=0.21; python_version >= '3.11'",  # mne-bids 0.21 requires python 3.11
+    "pybv; python_version >= '3.11'",  # to write BrainVision test recordings
 ]
 
 NUMPY2_INCOMPATIBLE_LIBRARIES = [
@@ -225,6 +227,8 @@ BIO_REQUIRE = ["biopython>=1.80"]
 
 NIBABEL_REQUIRE = ["nibabel>=5.3.2", "ipyniivue==2.4.2"]
 
+BIDS_REQUIRE = ["mne-bids>=0.21"]
+
 ICEBERG_REQUIRE = ["pyiceberg>=0.7.0"]
 
 EXTRAS_REQUIRE = {
@@ -247,6 +251,7 @@ EXTRAS_REQUIRE = {
     "pdfs": PDFS_REQUIRE,
     "bio": BIO_REQUIRE,
     "nibabel": NIBABEL_REQUIRE,
+    "bids": BIDS_REQUIRE,
     "iceberg": ICEBERG_REQUIRE,
 }
 
