@@ -2985,6 +2985,9 @@ class BaseDatasetTest(TestCase):
                     self.assertEqual(taken["filename"], dset["filename"])
                 with dset.take(0) as taken:
                     self.assertEqual(len(taken), 0)
+                with dset.take(-5) as taken:
+                    self.assertEqual(len(taken), 0)
+                    self.assertIsNone(taken._indices)
 
     def test_flatten_indices(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
