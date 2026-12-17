@@ -164,12 +164,23 @@ class Csv(datasets.ArrowBasedBuilder):
                     gen_kwargs={"files_iterables": files_iterables, "base_files": base_data_files[split_name]},
                 )
             )
+        if self.info.features is None:
+            try:
+                pa_table = next(iter(self._generate_tables(**splits[0].gen_kwargs)))[1]
+                self.info.features = datasets.Features.from_arrow_schema(pa_table.schema)
+            except StopIteration:
+                pass
         return splits
 
     def _cast_table(self, pa_table: pa.Table) -> pa.Table:
-        if self.config.features is not None:
-            schema = self.config.features.arrow_schema
-            if all(not require_storage_cast(feature) for feature in self.config.features.values()):
+        features = self.info.features if self.info.features is not None else self.config.features
+        if features is not None:
+            schema = features.arrow_schema
+            # adding missing columns
+            for column_name in set(features) - set(pa_table.column_names):
+                type = schema.field(column_name).type
+                pa_table = pa_table.append_column(column_name, pa.array([None] * len(pa_table), type=type))
+            if all(not require_storage_cast(feature) for feature in features.values()):
                 # cheaper cast
                 pa_table = pa.Table.from_arrays([pa_table[field.name] for field in schema], schema=schema)
             else:
@@ -181,6 +192,9 @@ class Csv(datasets.ArrowBasedBuilder):
         yield from base_files
 
     def _generate_tables(self, base_files, files_iterables):
+        # Only use dtype when features are explicitly set by the user (config.features),
+        # not when inferred automatically (info.features). For auto-inferred features,
+        # let pandas infer types naturally and rely on _cast_table for type conversion.
         schema = self.config.features.arrow_schema if self.config.features else None
         # dtype allows reading an int column as str
         dtype = (
