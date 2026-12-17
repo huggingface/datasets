@@ -8,7 +8,7 @@ If you have not run a Job before, start with the [Jobs quickstart](https://huggi
 
 ## What changes in a Job
 
-🤗 Datasets works the same in a Job as on your machine: [`load_dataset`], [`~Dataset.map`], [`~Dataset.filter`] and [`~Dataset.push_to_hub`] are the same calls (inside a Job, [`~Dataset.push_to_hub`] automatically adds the `hf_jobs` tag to the dataset card). What changes is the environment around them: how data gets into the Job, where it is while the Job runs (a local disk that is deleted when the Job ends), how results get out, and how many CPUs, GPUs and how much memory the Job has. [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets) in the Hub documentation covers each of these for Jobs in general. This guide shows the patterns that are specific to 🤗 Datasets.
+🤗 Datasets works the same in a Job as on your machine: [`load_dataset`], [`~Dataset.map`], [`~Dataset.filter`] and [`~Dataset.push_to_hub`] are the same calls. Inside a Job, [`~Dataset.push_to_hub`] also adds the `hf_jobs` tag to the dataset card (not available in `datasets` 5.2.0 or earlier). What changes is the environment around them: how data gets into the Job, where it is while the Job runs (a local disk that is deleted when the Job ends), how results get out, and how many CPUs, GPUs and how much memory the Job has. [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets) in the Hub documentation covers each of these for Jobs in general. This guide shows the patterns that are specific to 🤗 Datasets.
 
 ## Run a script on a larger machine
 
@@ -98,20 +98,25 @@ hf jobs uv run --flavor l4x1 --timeout 2h --secrets HF_TOKEN -- \
 On a multi-GPU flavor such as `a10g-largex2`, the same script splits the dataset across the GPUs.
 
 > [!WARNING]
-> Load the model inside the mapped function, as above, not in the main process. If the main process has already loaded the model, the processes that [`~Dataset.map`] starts can hang without an error trying to pickle the model to subprocesses. `torch.cuda.device_count()` is safe to call. If you must load the model before [`~Dataset.map`], call `multiprocess.set_start_method("spawn")` first, as shown in [Multiprocessing](./process#multiprocessing).
+> Load the model inside the mapped function, as above, not in the main process. If the main process has already loaded the model, the processes that [`~Dataset.map`] starts can hang without an error trying to pickle the model to subprocesses. [PyTorch](https://docs.pytorch.org/docs/stable/generated/torch.cuda.device_count.html) guarantees that `torch.cuda.device_count()` is safe before a fork only if NVML discovery succeeds. If you're unsure or need to load the model before [`~Dataset.map`], call `multiprocess.set_start_method("spawn")` first, as shown in [Multiprocessing](./process#multiprocessing).
 
 ## Process a dataset larger than the disk
 
 To process a dataset larger than the disk, [stream](./stream) it and push the result with [`IterableDataset.push_to_hub`], which uploads it in parts:
 
 ```py
+# /// script
+# dependencies = ["datasets"]
+# ///
+from datasets import load_dataset
+
 if __name__ == "__main__":
     dataset = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True)
     dataset = dataset.filter(lambda example: example["int_score"] >= 4)
     dataset.push_to_hub("username/fineweb-edu-high-quality", private=True, num_proc=4)
 ```
 
-`num_proc` processes the source files in parallel, and each process keeps one output file in memory before it uploads it. If the Job runs out of memory, decrease `num_proc` or select a flavor with more RAM. For other ways to read large datasets in a Job (DuckDB, Polars, mounted volumes), see [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets).
+`num_proc` processes the source files in parallel. By default, each process collects one shard in memory and writes it to a temporary Parquet file on disk before uploading it. If the Job runs out of memory, decrease `num_proc` or select a flavor with more RAM. For other ways to read large datasets in a Job (DuckDB, Polars, mounted volumes), see [Process large datasets](https://huggingface.co/docs/hub/jobs-large-datasets).
 
 ## Split the work across many Jobs
 
