@@ -588,6 +588,27 @@ def test_data_files_with_custom_file_name_column_in_metadata_file(cache_dir, tmp
     assert all("text" in example and "text_file_name" not in example for _, example in generator)
 
 
+def test_empty_and_null_file_names_in_metadata(cache_dir, tmp_path, auto_text_file):
+    file = tmp_path / "file.txt"
+    shutil.copyfile(auto_text_file, file)
+    metadata = tmp_path / "metadata.jsonl"
+    metadata.write_text(
+        '{"text_file_names": ["file.txt"], "file_names": []}\n'
+        '{"text_file_names": [], "file_names": null}\n'
+        '{"text_file_names": null, "file_names": ["file.txt"]}\n',
+        encoding="utf-8",
+    )
+
+    autofolder = DummyFolderBasedBuilder(data_files=[str(file), str(metadata)], cache_dir=cache_dir)
+    gen_kwargs = autofolder._split_generators(StreamingDownloadManager())[0].gen_kwargs
+    examples = [example for _, example in autofolder._generate_examples(**gen_kwargs)]
+    assert examples == [
+        {"text": [str(file)], "bases": []},
+        {"text": [], "bases": None},
+        {"text": None, "bases": [str(file)]},
+    ]
+
+
 def test_data_files_with_custom_file_names_column_in_metadata_file_large_string_list(
     cache_dir, tmp_path, auto_text_file
 ):
