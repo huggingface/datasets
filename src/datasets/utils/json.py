@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -24,15 +24,23 @@ def ujson_loads(*args, **kwargs):
         return pd.io.json.loads(*args, **kwargs)
 
 
-def json_encode_field(example: Any, json_field_path: list[str]) -> Any:
+def json_encode_field(example: Any, json_field_path: list[str], strict: bool = False) -> Any:
     if json_field_path:
         field, *json_field_path = json_field_path
         if example is None:
             return None
         elif field == 0:
-            return [json_encode_field(x, json_field_path) for x in example]
+            if strict and isinstance(example, (str, bytes, bytearray, Mapping)):
+                raise TypeError(
+                    f"Expected a list-like value to encode a List(Json) field, "
+                    f"got {type(example).__name__}"
+                )
+            return [json_encode_field(x, json_field_path, strict=strict) for x in example]
         else:
-            return {**example, field: json_encode_field(example.get(field), json_field_path)}
+            return {
+                **example,
+                field: json_encode_field(example.get(field), json_field_path, strict=strict),
+            }
     elif example is None:
         # keep missing values as real nulls instead of the JSON string "null"
         return None
