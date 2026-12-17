@@ -67,6 +67,9 @@ class BaseCompressedFileFileSystem(AbstractArchiveFileSystem):
             self.dir_cache = {f["name"]: f}
 
     def cat(self, path: str):
+        path = self._strip_protocol(path)
+        if path != self.uncompressed_name:
+            raise FileNotFoundError(path)
         with self._open_with_fsspec().open() as f:
             return f.read()
 
@@ -80,6 +83,8 @@ class BaseCompressedFileFileSystem(AbstractArchiveFileSystem):
         **kwargs,
     ):
         path = self._strip_protocol(path)
+        if path != self.uncompressed_name:
+            raise FileNotFoundError(path)
         if mode != "rb":
             raise ValueError(f"Tried to read with mode {mode} on file {self.fo} opened with mode 'rb'")
         return self._open_with_fsspec().open()
