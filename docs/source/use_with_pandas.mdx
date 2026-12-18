@@ -75,6 +75,19 @@ To import data from Pandas, you can use [`Dataset.from_pandas`]:
 ds = Dataset.from_pandas(df)
 ```
 
+A column of Pillow images becomes an [`Image`] feature.
+
+```python
+import pandas as pd
+from datasets import Dataset
+from PIL import Image
+
+colors = ["red", "blue"]
+df = pd.DataFrame({"image": [Image.new("RGB", (8, 8), color) for color in colors], "label": colors})
+ds = Dataset.from_pandas(df)
+assert ds[0]["image"].getpixel((0, 0)) == (255, 0, 0)
+```
+
 And you can use [`Dataset.to_pandas`] to export a Dataset to a Pandas DataFrame:
 
 

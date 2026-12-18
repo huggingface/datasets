@@ -200,6 +200,47 @@ def test_dataset_with_image_feature_from_pil_image(infer_feature, shared_datadir
 
 
 @require_pil
+@pytest.mark.parametrize("infer_feature", [False, True])
+def test_dataset_from_pandas_with_pil_images(infer_feature):
+    import PIL.Image
+
+    red = PIL.Image.new("RGB", (2, 3), "red")
+    blue = PIL.Image.new("RGB", (3, 2), "blue")
+    df = pd.DataFrame(
+        {"image": [pd.NA, red, blue], "label": ["missing", "red", "blue"]},
+        index=pd.Index([30, 10, 20], name="id"),
+    )
+    features = Features({"image": Image(), "label": Value("string"), "id": Value("int64")})
+
+    dset = Dataset.from_pandas(df, features=None if infer_feature else features)
+
+    assert dset.features["image"] == Image()
+    batch = dset[:]
+    assert batch["id"] == [30, 10, 20]
+    assert batch["label"] == ["missing", "red", "blue"]
+    assert batch["image"][0] is None
+    np.testing.assert_array_equal(batch["image"][1], red)
+    np.testing.assert_array_equal(batch["image"][2], blue)
+    assert df["image"].iloc[1] is red
+
+
+@require_pil
+def test_dataset_from_pandas_with_undecoded_image(shared_datadir):
+    import PIL.Image
+
+    image_path = str(shared_datadir / "test_image_rgb.jpg")
+    thumbnail = PIL.Image.new("L", (2, 2), 127)
+    with PIL.Image.open(image_path) as image:
+        df = pd.DataFrame({"image": [image], "thumbnail": [thumbnail]}, index=pd.Index([7], name="id"))
+        features = Features({"image": Image(decode=False), "thumbnail": Image()})
+        dset = Dataset.from_pandas(df, features=features, preserve_index=False)
+
+    assert dset.features == features
+    assert dset[0]["image"] == {"path": image_path, "bytes": None}
+    np.testing.assert_array_equal(dset[0]["thumbnail"], thumbnail)
+
+
+@require_pil
 def test_dataset_with_image_feature_from_np_array():
     import PIL.Image
 
