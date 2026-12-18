@@ -2369,6 +2369,20 @@ class BaseDatasetTest(TestCase):
                     self.assertDictEqual(dset.features, Features({"filename": Value("string")}))
                     self.assertDictEqual(dset_select_five.features, Features({"filename": Value("string")}))
 
+    def test_select_negative_indices(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir) as dset:
+                n = len(dset)
+                # negative indices are accepted and behave like `__getitem__` / Python lists
+                with dset.select([-1]) as selected:
+                    self.assertEqual(len(selected), 1)
+                    self.assertEqual(selected[0], dset[-1])
+                with dset.select([0, -1, -2]) as selected:
+                    self.assertEqual(selected[:], dset[[0, n - 1, n - 2]])
+                # a negative index out of range still raises a clear IndexError (not an OverflowError)
+                with self.assertRaises(IndexError):
+                    dset.select([-(n + 1)])
+
     def test_select_then_map(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
             with self._create_dummy_dataset(in_memory, tmp_dir) as dset:
