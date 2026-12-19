@@ -4479,6 +4479,17 @@ def _check_generator_dataset(dataset, expected_features, split):
         assert dataset.features[feature].dtype == expected_dtype
 
 
+def test_dataset_from_generator_keeps_optional_columns(tmp_path):
+    def generate():
+        yield {"text": "hello"}
+        yield {"text": "おしょうしな", "dialect": "Yamagata"}
+        yield {"text": "goodbye"}
+
+    dataset = Dataset.from_generator(generate, cache_dir=tmp_path, writer_batch_size=2)
+    assert dataset.column_names == ["text", "dialect"]
+    assert dataset["dialect"][:] == [None, "Yamagata", None]
+
+
 @pytest.mark.parametrize("keep_in_memory", [False, True])
 def test_dataset_from_generator_keep_in_memory(keep_in_memory, data_generator, tmp_path):
     cache_dir = tmp_path / "cache"
