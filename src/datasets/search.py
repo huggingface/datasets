@@ -80,7 +80,7 @@ class BaseIndex:
         """
         total_scores, total_indices = [], []
         for query in queries:
-            scores, indices = self.search(query, k)
+            scores, indices = self.search(query, k, **kwargs)
             total_scores.append(scores)
             total_indices.append(indices)
         return BatchedSearchResults(total_scores, total_indices)
@@ -753,8 +753,8 @@ class IndexableMixin:
         """
         self._check_index_is_initialized(index_name)
         scores, indices = self.search(index_name, query, k, **kwargs)
-        top_indices = [i for i in indices if i >= 0]
-        return NearestExamplesResults(scores[: len(top_indices)], self[top_indices])
+        top_scores, top_indices = _filter_valid_results(scores, indices)
+        return NearestExamplesResults(top_scores, self[top_indices])
 
     def get_nearest_examples_batch(
         self, index_name: str, queries: Union[list[str], np.array], k: int = 10, **kwargs
@@ -777,9 +777,19 @@ class IndexableMixin:
         """
         self._check_index_is_initialized(index_name)
         total_scores, total_indices = self.search_batch(index_name, queries, k, **kwargs)
-        total_scores = [
-            scores_i[: len([i for i in indices_i if i >= 0])]
-            for scores_i, indices_i in zip(total_scores, total_indices)
+        filtered = [
+            _filter_valid_results(scores_i, indices_i) for scores_i, indices_i in zip(total_scores, total_indices)
         ]
-        total_samples = [self[[i for i in indices if i >= 0]] for indices in total_indices]
+        total_scores = [scores_i for scores_i, _ in filtered]
+        total_samples = [self[indices_i] for _, indices_i in filtered]
         return BatchedNearestExamplesResults(total_scores, total_samples)
+
+
+def _filter_valid_results(scores, indices):
+    valid_mask = [i >= 0 for i in indices]
+    top_indices = [i for i, valid in zip(indices, valid_mask) if valid]
+    if isinstance(scores, np.ndarray):
+        top_scores = scores[np.asarray(valid_mask, dtype=bool)]
+    else:
+        top_scores = [s for s, valid in zip(scores, valid_mask) if valid]
+    return top_scores, top_indices
