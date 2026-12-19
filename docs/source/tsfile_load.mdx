@@ -9,7 +9,7 @@ This loader is provided as a separate guide because it does not follow the usual
 The loader depends on the [`tsfile`](https://pypi.org/project/tsfile/) Python package:
 
 ```bash
-pip install "tsfile>=2.5.0"
+pip install "tsfile>=2.5.1"
 ```
 
 ## Data model and output layout
@@ -61,7 +61,8 @@ Map files to splits explicitly:
 Use `streaming=True` to read a TsFile through a seekable remote filesystem. Datasets on the
 Hugging Face Hub use `HfFileSystem` and need no extra HTTP dependencies. For HTTP(S) URLs
 outside the Hub, install `fsspec[http]` and use a server that supports byte-range requests.
-Filesystem buffering can fetch an entire small file.
+TsFile 2.5.1 caches remote reads in blocks. Small files may still be fetched in full.
+You can override the filesystem's default buffering with `storage_options`.
 
 ```bash
 pip install "fsspec[http]"

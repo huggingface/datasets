@@ -41,7 +41,7 @@ from typing import Any, Literal, Optional
 
 import numpy as np
 import pyarrow as pa
-from fsspec.caching import BlockCache, BytesCache, ReadAheadCache
+from fsspec.caching import BaseCache, BytesCache, ReadAheadCache
 from packaging.version import Version
 
 import datasets
@@ -228,8 +228,6 @@ class _MissingTableError(ValueError):
 
 
 _TSFILE_MAGIC = b"TsFile"
-_REMOTE_BLOCK_SIZE = 256 * 1024
-_REMOTE_CACHE_BLOCKS = 16
 
 
 # ---------------------------------------------------------------------------
@@ -277,8 +275,8 @@ class TsFile(datasets.ArrowBasedBuilder):
         all_files = [f for files in data_files.values() for f in files]
         # Check once before the per-file error policy can skip an incompatible SDK.
         has_remote_files = any(not is_local_path(file) for file in all_files)
-        if has_remote_files and Version(package_version("tsfile")) < Version("2.5.0"):
-            raise ImportError('Streaming remote TsFiles requires tsfile>=2.5.0. Run pip install -U "tsfile>=2.5.0".')
+        if has_remote_files and Version(package_version("tsfile")) < Version("2.5.1"):
+            raise ImportError('Streaming remote TsFiles requires tsfile>=2.5.1. Run pip install -U "tsfile>=2.5.1".')
         scan = self._scan_metadata(all_files)
         if scan is None:
             raise ValueError(
@@ -600,7 +598,7 @@ class TsFile(datasets.ArrowBasedBuilder):
                         # output schema can interpret them in the configured timestamp unit.
                         field_parts[f].append(col.cast(pa.int64()).to_numpy(zero_copy_only=False))
                     elif pa.types.is_date(col.type):
-                        # TsFile 2.5.0 uses local time to convert DATE to Arrow date32. Changes
+                        # TsFile 2.5.1 uses local time to convert DATE to Arrow date32. Changes
                         # in the UTC offset since 1970 can shift a date by one day. The batch
                         # already contains the converted day count, so we preserve it here.
                         field_parts[f].append(col.cast(pa.int32()).to_numpy(zero_copy_only=False))
@@ -730,8 +728,8 @@ class TsFile(datasets.ArrowBasedBuilder):
         """Validate the magic header and keep the source alive until its reader closes.
 
         In streaming mode, ``open`` is patched to ``xopen`` and returns a
-        seekable fsspec file object. TsFile 2.5.0 can read that object directly;
-        remote URLs must not be passed to the native local-path reader.
+        seekable fsspec file object. Pass that object to TsFile so it can
+        seek between metadata and data without reopening the URL as a local path.
 
         The magic check also prevents invalid files from reaching native code.
         """
@@ -746,13 +744,11 @@ class TsFile(datasets.ArrowBasedBuilder):
                     isinstance(cache, (BytesCache, ReadAheadCache))
                     and cache.size is not None
                     and cache.blocksize == getattr(source, "DEFAULT_BLOCK_SIZE", None)
-                    and cache.blocksize > _REMOTE_BLOCK_SIZE
-                    and "block_size" not in storage_options
+                    and {"block_size", "cache_type", "cache_options"}.isdisjoint(storage_options)
                 ):
-                    # TsFile seeks between metadata and data, so keep recently read blocks across seeks.
-                    source.cache = BlockCache(
-                        _REMOTE_BLOCK_SIZE, cache.fetcher, cache.size, maxblocks=_REMOTE_CACHE_BLOCKS
-                    )
+                    # TsFile 2.5.1 caches ranges itself. Disable fsspec's default read-ahead
+                    # without using block_size=0, which makes HTTP and Hub streams non-seekable.
+                    source.cache = BaseCache(0, cache.fetcher, cache.size)
                 header = source.read(len(_TSFILE_MAGIC))
             except OSError as e:
                 raise ValueError(f"Cannot open file {file!r}: {e}") from e

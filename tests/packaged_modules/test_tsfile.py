@@ -613,7 +613,7 @@ def test_load_all_supported_types(all_types_tsfile_path):
     assert row["col_string"] == ["str_0", "str_1", "str_2"]
     assert row["col_timestamp"][0] == datetime(2020, 9, 13, 12, 26, 40)
     # TODO: Re-enable these assertions once TsFile's Arrow DATE conversion is timezone-independent.
-    # Under TZ=Asia/Singapore, TsFile 2.5.0 returns 2023-12-31 for 2024-01-01.
+    # Under TZ=Asia/Singapore, TsFile 2.5.1 returns 2023-12-31 for 2024-01-01.
     # assert row["col_date"][0] == date(2024, 1, 1)
     # assert row["col_date"][2] == date(2024, 1, 3)
     assert row["col_blob"][0] == b"blob0"
@@ -783,27 +783,37 @@ def test_http_streaming_limits_download_before_first_row(tmp_path):
 
 
 @pytest.mark.parametrize("on_bad_files", ["error", "warn", "skip"])
-def test_remote_streaming_requires_tsfile_2_5(http_tsfile, monkeypatch, on_bad_files):
+def test_remote_streaming_requires_tsfile_2_5_1(http_tsfile, monkeypatch, on_bad_files):
     path, url, _ = http_tsfile
-    monkeypatch.setattr(tsfile_module, "package_version", lambda name: "2.4.0")
-    with pytest.raises(ImportError, match=r"tsfile>=2\.5\.0"):
+    monkeypatch.setattr(tsfile_module, "package_version", lambda name: "2.5.0")
+    with pytest.raises(ImportError, match=r"tsfile>=2\.5\.1"):
         load_dataset("tsfile", data_files=url, streaming=True, on_bad_files=on_bad_files)
     local = load_dataset("tsfile", data_files=str(path), split="train", streaming=True)
     assert len(list(local)) == 3
 
 
-@pytest.mark.parametrize("block_size", [1024 * 1024, 5 * 1024 * 1024])
-def test_http_streaming_preserves_custom_block_size(http_tsfile, monkeypatch, block_size):
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"block_size": 1024 * 1024},
+        {"block_size": 5 * 1024 * 1024},
+        {"cache_type": "readahead"},
+        {"cache_options": {"trim": False}},
+    ],
+)
+def test_http_streaming_preserves_cache_options(http_tsfile, monkeypatch, options):
     _, url, _ = http_tsfile
 
     def open_reader(source):
-        assert source.cache.blocksize == block_size
+        assert source.cache.name == options.get("cache_type", "bytes")
+        if "block_size" in options:
+            assert source.cache.blocksize == options["block_size"]
+        if "cache_options" in options:
+            assert not source.cache.trim
         return TsFileReader(source)
 
     monkeypatch.setattr(tsfile, "TsFileReader", open_reader)
-    dataset = load_dataset(
-        "tsfile", data_files=url, split="train", streaming=True, storage_options={"http": {"block_size": block_size}}
-    )
+    dataset = load_dataset("tsfile", data_files=url, split="train", streaming=True, storage_options={"http": options})
     assert len(list(dataset)) == 3
 
 
