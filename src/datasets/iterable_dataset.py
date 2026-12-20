@@ -4429,7 +4429,7 @@ class IterableDataset(DatasetInfoMixin):
         # Without this, map() would set info.features=None (its default), losing all schema info.
         new_features = None
         if self._info.features is not None:
-            column_features = _infer_features_from_batch({name: list(column)})
+            column_features = _infer_features_from_batch({name: list(column[: config.DEFAULT_MAX_BATCH_SIZE])})
             new_features = Features({**self._info.features, **column_features})
         return self.map(partial(add_column_fn, name=name, column=column), with_indices=True, features=new_features)
 

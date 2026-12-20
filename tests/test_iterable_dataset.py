@@ -3404,6 +3404,33 @@ def test_iterable_dataset_add_column(dataset_with_several_columns: IterableDatas
     assert "new_column" in new_dataset.column_names
 
 
+@pytest.mark.parametrize("column_type", [list, np.array])
+def test_iterable_dataset_add_column_preserves_features(column_type):
+    features = Features({"id": Value("int32")})
+    dataset = IterableDataset.from_generator(lambda: ({"id": i} for i in range(3)), features=features)
+
+    result = dataset.add_column("new_column", column_type([10, 20, 30]))
+
+    assert result.features == Features({"id": Value("int32"), "new_column": Value("int64")})
+    assert dataset.features == features
+    assert list(result) == [{"id": i, "new_column": value} for i, value in enumerate([10, 20, 30])]
+
+
+def test_iterable_dataset_add_column_does_not_copy_entire_column():
+    class IndexableColumn(list):
+        def __iter__(self):
+            raise AssertionError("Feature inference must not iterate over the entire column")
+
+    count = config.DEFAULT_MAX_BATCH_SIZE + 1
+    dataset = IterableDataset.from_generator(
+        lambda: ({"id": i} for i in range(count)), features=Features({"id": Value("int32")})
+    )
+    result = dataset.add_column("new_column", IndexableColumn(range(count)))
+
+    assert result.features["new_column"] == Value("int64")
+    assert list(result)[-1] == {"id": count - 1, "new_column": count - 1}
+
+
 def test_iterable_dataset_rename_column(dataset_with_several_columns: IterableDataset):
     new_dataset = dataset_with_several_columns.rename_column("id", "new_id")
     assert list(new_dataset) == [
