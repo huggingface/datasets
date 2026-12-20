@@ -36,15 +36,12 @@ Use the `-` operator to start from the end of the dataset:
  'text': 'things really get weird , though not particularly scary : the movie is all portent and no content .'}
 ```
 
-Indexing by the column name returns a list of all the values in the column:
+Indexing by the column name returns a [`Column`] object containing all the values in the column (shown here truncated):
 
 ```py
 >>> dataset["text"]
-['the rock is destined to be the 21st century\'s new " conan " and that he\'s going to make a splash even greater than arnold schwarzenegger , jean-claud van damme or steven segal .',
- 'the gorgeously elaborate continuation of " the lord of the rings " trilogy is so huge that a column of words cannot adequately describe co-writer/director peter jackson\'s expanded vision of j . r . r . tolkien\'s middle-earth .',
- 'effective but too-tepid biopic',
- ...,
- 'things really get weird , though not particularly scary : the movie is all portent and no content .']
+Column(['the rock is destined ...', 'the gorgeously elaborate ...',
+        'effective but too-tepid biopic', 'things really get weird ...', ...])
 ```
 
 You can combine row and column name indexing to return a specific value at a position:
