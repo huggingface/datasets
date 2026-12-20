@@ -4249,8 +4249,12 @@ def test_iterable_dataset_batch_by_column(num_shards: int):
 
 
 @pytest.mark.parametrize("format_type", ["pyarrow", "pandas"])
-def test_iterable_dataset_batch_with_table_format(format_type):
-    ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_iterable_dataset_batch_with_table_format(format_type, arrow_backed):
+    if arrow_backed:
+        ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+    else:
+        ds = IterableDataset.from_generator(lambda: ({"a": i} for i in range(1, 5)))
 
     left = list(ds.with_format(format_type).batch(2))
     right = list(ds.batch(2).with_format(format_type))
