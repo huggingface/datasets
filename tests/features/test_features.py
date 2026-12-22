@@ -998,6 +998,19 @@ NESTED_COMPARISON = [
             Features({"a": List({"y": Value("string")}, length=2)}),
         ],
     ],
+    # Three parts, where the first one has a null field that the other two agree on
+    [
+        [
+            Features({"a": List({"x": Value("null"), "y": Value("int64")})}),
+            Features({"a": List({"x": Value("string"), "y": Value("null")})}),
+            Features({"a": List({"x": Value("string"), "y": Value("int64")})}),
+        ],
+        [
+            Features({"a": List({"x": Value("string"), "y": Value("int64")})}),
+            Features({"a": List({"x": Value("string"), "y": Value("int64")})}),
+            Features({"a": List({"x": Value("string"), "y": Value("int64")})}),
+        ],
+    ],
 ]
 
 
@@ -1014,9 +1027,21 @@ def test_features_alignment(features: tuple[list[Features], list[Features]]):
         [Features({"a": List({"y": Value("int64")})}), Features({"a": List({"y": Value("string")})})],
         [Features({"a": List(Value("int64"))}), Features({"a": LargeList(Value("int64"))})],
         [Features({"a": List(Value("int64"), length=2)}), Features({"a": List(Value("int64"))})],
+        # Three parts, where the first one has a null field that the other two disagree on
+        [
+            Features({"a": List({"x": Value("null"), "y": Value("int64")})}),
+            Features({"a": List({"x": Value("string"), "y": Value("null")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("int64")})}),
+        ],
+        # Same without the list
+        [
+            Features({"a": {"x": Value("null"), "y": Value("int64")}}),
+            Features({"a": {"x": Value("string"), "y": Value("null")}}),
+            Features({"a": {"x": Value("int64"), "y": Value("int64")}}),
+        ],
     ],
 )
-def test_features_alignment_of_different_lists_fails(inputs: list[Features]):
+def test_features_alignment_of_incompatible_features_fails(inputs: list[Features]):
     with pytest.raises(ValueError, match="can't be aligned"):
         _check_if_features_can_be_aligned(inputs)
 

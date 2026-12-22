@@ -2542,18 +2542,22 @@ def _check_if_features_can_be_aligned(features_list: list[Features]):
             if k not in name2feature or _is_null_feature(name2feature[k]):
                 name2feature[k] = v
 
-    for features in features_list:
-        for k, v in features.items():
-            if isinstance(v, dict) and isinstance(name2feature[k], dict):
-                # Deep checks for structure.
-                _check_if_features_can_be_aligned([name2feature[k], v])
-            elif not _is_null_feature(v) and _is_same_list_type(name2feature[k], v):
-                # Deep checks for the items of the lists.
-                _check_if_features_can_be_aligned([{k: name2feature[k].feature}, {k: v.feature}])
-            elif not _is_null_feature(v) and name2feature[k] != v:
-                raise ValueError(
-                    f'The features can\'t be aligned because the key {k} of features {features} has unexpected type - {v} (expected either {name2feature[k]} or Value("null").'
-                )
+    for k, feature in name2feature.items():
+        # Check all the parts at once, since two parts can disagree on a field that is null in the first one.
+        values = [features[k] for features in features_list if k in features and not _is_null_feature(features[k])]
+        if isinstance(feature, dict) and all(isinstance(v, dict) for v in values):
+            # Deep checks for structure.
+            _check_if_features_can_be_aligned(values)
+        elif all(_is_same_list_type(feature, v) for v in values):
+            # Deep checks for the items of the lists.
+            _check_if_features_can_be_aligned([{k: v.feature} for v in values])
+        else:
+            for features in features_list:
+                v = features.get(k)
+                if v is not None and not _is_null_feature(v) and v != feature:
+                    raise ValueError(
+                        f'The features can\'t be aligned because the key {k} of features {features} has unexpected type - {v} (expected either {feature} or Value("null").'
+                    )
 
 
 def _fix_for_backward_compatible_features(feature: Any) -> FeatureType:
