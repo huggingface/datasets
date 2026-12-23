@@ -4865,7 +4865,7 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._ex_iterable.iter_arrow is not None:
+        if self._ex_iterable.iter_arrow is not None or (self._formatting and self._formatting.is_table):
             return (
                 self.with_format("arrow")
                 .map(
