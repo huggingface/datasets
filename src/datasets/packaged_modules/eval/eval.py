@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from itertools import islice
 from typing import Iterable
 
@@ -61,14 +62,33 @@ class Eval(datasets.GeneratorBasedBuilder):
         sample_files = [log_file for log_file in log_files if os.path.basename(os.path.dirname(log_file)) == "samples"]
         sample_files.sort(key=self._sort_samples_key)
         for sample_file in sample_files:
-            with open(sample_file) as f:
-                sample = json.load(f)
-                for field in sample:
-                    if isinstance(sample[field], dict):
-                        sample[field] = json.dumps(sample[field])
-                    if isinstance(sample[field], list):
-                        sample[field] = [json.dumps(x) for x in sample[field]]
-                yield sample
+            try:
+                with open(sample_file) as f:
+                    sample = json.load(f)
+            except NotImplementedError:
+                # inspect_ai writes zstd-compressed logs, but zipfile only supports zstd from Python 3.14
+                if not sample_file.startswith("zip://") or sys.version_info >= (3, 14):
+                    raise
+                sample = self._load_zstd_sample(sample_file)
+            for field in sample:
+                if isinstance(sample[field], dict):
+                    sample[field] = json.dumps(sample[field])
+                if isinstance(sample[field], list):
+                    sample[field] = [json.dumps(x) for x in sample[field]]
+            yield sample
+
+    def _load_zstd_sample(self, sample_file: str):
+        try:
+            from backports.zstd import zipfile
+        except ImportError:
+            raise ImportError(
+                "Can't read this log, probably because it's compressed with zstd (Python < 3.14 can't read zstd). "
+                "Please pip install backports.zstd"
+            ) from None
+        # sample_file looks like "zip://samples/1_epoch_1.json::path/to/log.eval"
+        member, log_file = sample_file[len("zip://") :].split("::", 1)
+        with open(log_file, "rb") as f, zipfile.ZipFile(f) as z:
+            return json.loads(z.read(member))
 
     def _generate_shards(self, base_files, logs_files_iterables):
         yield from base_files

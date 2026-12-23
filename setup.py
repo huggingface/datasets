@@ -169,6 +169,7 @@ TESTS_REQUIRE = [
     "pytest-xdist",
     # optional dependencies
     "aiohttp",
+    "backports.zstd; python_version < '3.14'",  # zipfile supports zstd from python 3.14
     "elasticsearch>=7.17.12,<8.0.0",  # 8.0 asks users to provide hosts or cloud_id when instantiating ElasticSearch(); 7.9.1 has legacy numpy.float_ which was fixed in https://github.com/elastic/elasticsearch-py/pull/2551.
     "faiss-cpu>=1.8.0.post1",  # Pins numpy < 2
     "h5py",
