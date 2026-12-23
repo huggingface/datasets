@@ -112,9 +112,12 @@ class TarExtractor(BaseExtractor):
             return target != base and not target.startswith(base + os.sep)
 
         def badlink(info: tarfile.TarInfo, base: str) -> bool:
-            # Links are interpreted relative to the directory containing the link
-            tip = resolved(os.path.join(base, os.path.dirname(info.name)))
-            return badpath(info.linkname, base=tip)
+            # Symlink targets are relative to the directory containing the link;
+            # hard-link targets are relative to the archive root.
+            link_path = (
+                os.path.join(os.path.dirname(info.name), info.linkname) if info.issym() else info.linkname
+            )
+            return badpath(link_path, base)
 
         base = resolved(output_path)
 
