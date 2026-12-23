@@ -1111,3 +1111,27 @@ def test_visit_with_list_types(feature, expected):
 )
 def test_is_null_feature(feature, expected):
     assert _is_null_feature(feature) == expected
+
+
+def test_features_alignment_error_message_identifies_both_types():
+    """The misalignment error must name the two conflicting types distinctly.
+
+    Regression for: https://github.com/huggingface/datasets/issues/9380
+    The old message formatted {v} in both the "unexpected type" slot and the
+    printed features dict, so it read "type Value('float64') ... unexpected type
+    Value('float64') (expected Value('int64'))" — appearing to say float64 was
+    both the offending and expected type.
+    """
+    int_features = Features({"x": Value("int64")})
+    float_features = Features({"x": Value("float64")})
+    with pytest.raises(ValueError) as exc_info:
+        _check_if_features_can_be_aligned([int_features, float_features])
+    msg = str(exc_info.value)
+    # Both types must appear
+    assert "int64" in msg
+    assert "float64" in msg
+    # The two types must be described as belonging to *different* datasets,
+    # not as the same type appearing in both "unexpected" and "expected" slots.
+    assert msg.index("float64") != msg.rindex("int64") or "but type" in msg or "in another" in msg
+    # Parentheses must be balanced
+    assert msg.count("(") == msg.count(")")

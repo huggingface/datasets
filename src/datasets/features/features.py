@@ -2538,7 +2538,9 @@ def _check_if_features_can_be_aligned(features_list: list[Features]):
                 _check_if_features_can_be_aligned([name2feature[k], v])
             elif not _is_null_feature(v) and name2feature[k] != v:
                 raise ValueError(
-                    f'The features can\'t be aligned because the key {k} of features {features} has unexpected type - {v} (expected either {name2feature[k]} or Value("null").'
+                    f"The features can't be aligned because the key {k} has type {v} in features {features}"
+                    f" but type {name2feature[k]} in another dataset"
+                    f' (expected either {name2feature[k]} or Value("null")).'
                 )
 
 
