@@ -56,6 +56,13 @@ def test_pdf_decode_example_is_idempotent(shared_datadir):
 
 
 @require_pdfplumber
+def test_pdf_decode_example_rejects_non_pdf_objects():
+    # only an already decoded pdfplumber PDF is returned as is, other unsupported types still raise
+    with pytest.raises(TypeError):
+        Pdf().decode_example(object())
+
+
+@require_pdfplumber
 def test_iterable_dataset_with_pdf_feature_decoded_twice(shared_datadir):
     import pdfplumber
 
