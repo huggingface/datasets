@@ -692,6 +692,7 @@ def test_image_embed_storage(shared_datadir):
         (np.arange(16).reshape(4, 4).astype(np.uint8), "exact_match", "PNG"),
         (np.arange(16).reshape(4, 4).astype(np.uint16), "exact_match", "TIFF"),
         (np.arange(16).reshape(4, 4).astype(np.int64), "downcast->|i4", "TIFF"),
+        (np.arange(16).reshape(4, 4).astype(np.float16), "upcast->|f4", "TIFF"),
         (np.arange(16).reshape(4, 4).astype(np.complex128), "error", None),
         (np.arange(16).reshape(2, 2, 4).astype(np.uint8), "exact_match", "PNG"),
         (np.arange(16).reshape(2, 2, 4), "downcast->|u1", "PNG"),
@@ -699,10 +700,10 @@ def test_image_embed_storage(shared_datadir):
     ],
 )
 def test_encode_np_array(array, dtype_cast, expected_image_format):
-    if dtype_cast.startswith("downcast"):
-        _, dest_dtype = dtype_cast.split("->")
+    if "->" in dtype_cast:
+        direction, dest_dtype = dtype_cast.split("->")
         dest_dtype = np.dtype(dest_dtype)
-        with pytest.warns(UserWarning, match=f"Downcasting array dtype.+{dest_dtype}.+"):
+        with pytest.warns(UserWarning, match=f"{direction.capitalize()}ing array dtype.+{dest_dtype}.+"):
             encoded_image = Image().encode_example(array)
     elif dtype_cast == "error":
         with pytest.raises(TypeError):
@@ -720,3 +721,10 @@ def test_encode_np_array(array, dtype_cast, expected_image_format):
     decoded_image = Image().decode_example(encoded_image)
     assert decoded_image.format == expected_image_format
     np.testing.assert_array_equal(np.array(decoded_image), array)
+
+
+@require_pil
+def test_encode_np_array_multi_channel_float_error_message():
+    # a channel-first float image is read as 1 row x 150 columns x 150 channels
+    with pytest.raises(TypeError, match=r"Only uint8 is supported .+ shape \(1, 150, 150\)"):
+        encode_np_array(np.zeros((1, 150, 150)))

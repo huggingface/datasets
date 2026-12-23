@@ -391,16 +391,21 @@ def encode_np_array(array: np.ndarray) -> dict:
 
     # Multi-channel array case (only np.dtype("|u1") is allowed)
     if array.shape[2:]:
+        dest_dtype = np.dtype("|u1")
         if dtype_kind not in ["u", "i"]:
             raise TypeError(
-                f"Unsupported array dtype {dtype} for image encoding. Only {dest_dtype} is supported for multi-channel arrays."
+                f"Unsupported array dtype {dtype} for image encoding. Only {dest_dtype} is supported for multi-channel arrays "
+                f"(got an array of shape {array.shape}, read as height x width x channels)."
             )
-        dest_dtype = np.dtype("|u1")
         if dtype != dest_dtype:
             warnings.warn(f"Downcasting array dtype {dtype} to {dest_dtype} to be compatible with 'Pillow'")
     # Exact match
     elif dtype in _VALID_IMAGE_ARRAY_DTPYES:
         dest_dtype = dtype
+    # float16 has no Pillow mode and halving its size gives the invalid "f1", so upcast to float32 (lossless)
+    elif dtype_kind == "f" and dtype_itemsize < 4:
+        dest_dtype = np.dtype(dtype_byteorder + "f4")
+        warnings.warn(f"Upcasting array dtype {dtype} to {dest_dtype} to be compatible with 'Pillow'")
     else:  # Downcast the type within the kind (np.can_cast(from_type, to_type, casting="same_kind") doesn't behave as expected, so do it manually)
         while dtype_itemsize >= 1:
             dtype_str = dtype_byteorder + dtype_kind + str(dtype_itemsize)
