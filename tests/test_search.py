@@ -227,6 +227,11 @@ class ElasticSearchIndexTest(TestCase):
             index = ElasticSearchIndex(es_client=es_client)
             mocked_bulk.return_value([(True, None)] * 3)
             index.add_documents(["foo", "bar", "foobar"])
+            create_body = mocked_index_create.call_args.kwargs["body"]
+            self.assertEqual(
+                create_body["settings"]["analysis"]["analyzer"]["stop_standard"],
+                {"type": "standard", "stopwords": "_english_"},
+            )
 
             # single query
             query = "foo"

@@ -6632,7 +6632,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                     {
                         "settings": {
                             "number_of_shards": 1,
-                            "analysis": {"analyzer": {"stop_standard": {"type": "standard", " stopwords": "_english_"}}},
+                            "analysis": {"analyzer": {"stop_standard": {"type": "standard", "stopwords": "_english_"}}},
                         },
                         "mappings": {
                             "properties": {
