@@ -2732,6 +2732,80 @@ class BaseDatasetTest(TestCase):
                     for col_name in dset.column_names:
                         self.assertEqual(len(dset_to_polars[col_name]), dset.num_rows)
 
+    def test_arrow_c_stream(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
+                # Full dataset via Arrow PyCapsule interface
+                table = pa.table(dset)
+                self.assertEqual(table.num_rows, len(dset))
+                self.assertListEqual(table.column_names, dset.column_names)
+                self.assertEqual(table.to_pydict(), dset.to_dict())
+
+                # Indexed dataset (select / reorder / multi-batch streaming)
+                with patch.object(datasets.config, "DEFAULT_MAX_BATCH_SIZE", 2):
+                    with dset.select([3, 0, 1, 3, 2]) as selected:
+                        selected_table = pa.table(selected)
+                        self.assertEqual(selected_table.to_pydict(), selected.to_dict())
+
+                # Empty selected dataset preserves schema
+                with dset.select([]) as empty_selected:
+                    empty_table = pa.table(empty_selected)
+                    self.assertEqual(empty_table.num_rows, 0)
+                    self.assertEqual(empty_table.schema, empty_selected._data.schema)
+
+                # Formatting on the dataset does not affect export or get mutated
+                formatted = dset.with_format("numpy", columns=[dset.column_names[0]])
+                self.assertEqual(pa.table(formatted).to_pydict(), dset.to_dict())
+                self.assertEqual(formatted.format["type"], "numpy")
+
+        # Empty 0-column and 0-row typed datasets
+        empty_dset = Dataset.from_dict({})
+        empty_table = pa.table(empty_dset)
+        self.assertEqual(empty_table.num_rows, 0)
+        self.assertEqual(empty_table.num_columns, 0)
+
+        empty_typed_dset = Dataset.from_dict({"a": []})
+        empty_typed_table = pa.table(empty_typed_dset)
+        self.assertEqual(empty_typed_table.num_rows, 0)
+        self.assertListEqual(empty_typed_table.column_names, ["a"])
+
+        # Repeated consumption works cleanly
+        self.assertEqual(pa.table(empty_typed_dset).schema, empty_typed_table.schema)
+
+        # Concatenated dataset, ClassLabel, Array2D, and requested_schema casting
+        ds1 = Dataset.from_dict(
+            {"text": ["a", "b"], "label": [0, 1]},
+            features=Features({"text": Value("string"), "label": ClassLabel(names=["neg", "pos"])}),
+        )
+        ds2 = Dataset.from_dict(
+            {"text": ["c"], "label": [0]},
+            features=Features({"text": Value("string"), "label": ClassLabel(names=["neg", "pos"])}),
+        )
+        concat_ds = concatenate_datasets([ds1, ds2])
+        self.assertEqual(pa.table(concat_ds).to_pydict(), {"text": ["a", "b", "c"], "label": [0, 1, 0]})
+
+        requested = pa.schema([("text", pa.string()), ("label", pa.int32())])
+        casted = pa.RecordBatchReader.from_stream(ds1, schema=requested).read_all()
+        self.assertEqual(casted.schema.field("label").type, pa.int32())
+        self.assertEqual(casted.to_pydict(), {"text": ["a", "b"], "label": [0, 1]})
+
+        arr_ds = Dataset.from_dict(
+            {"x": [[[1.0, 2.0], [3.0, 4.0]]]},
+            features=Features({"x": Array2D(shape=(2, 2), dtype="float32")}),
+        )
+        arr_table = pa.table(arr_ds)
+        self.assertEqual(arr_table.num_rows, 1)
+        self.assertEqual(arr_table.schema, arr_ds._data.schema)
+
+    @require_polars
+    def test_arrow_c_stream_polars(self, in_memory):
+        import polars as pl
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
+                df = pl.DataFrame(dset)
+                self.assertEqual(df.to_dict(as_series=False), dset.to_dict())
+
     def test_to_parquet(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
             # File path argument
