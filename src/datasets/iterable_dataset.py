@@ -1553,7 +1553,9 @@ class MappedExamplesIterable(_BaseExamplesIterable):
 
     @property
     def is_typed(self):
-        return self.features is not None  # user has extracted features
+        # The outputs of the function are not cast to the features here, so they are only typed when the
+        # function itself decodes the examples, which is the case for the decoding step set up by decode().
+        return self.decoding_pool is not None
 
     @property
     def features(self):
@@ -2002,6 +2004,11 @@ class FilteredExamplesIterable(MappedExamplesIterable):
             formatting=formatting,
             features=features,
         )
+
+    @property
+    def is_typed(self):
+        # filtering only drops examples, so they are as typed as the ones from the underlying iterable
+        return self.ex_iterable.is_typed
 
     def _iter(self):
         for key, example in super()._iter():
@@ -3140,7 +3147,7 @@ class IterableDataset(DatasetInfoMixin):
                 ex_iterable, batch_size=batch_size, drop_last_batch=drop_last_batch, force_convert_to_arrow=True
             )
 
-        if self._formatting or (self.features and ex_iterable.features != self.features):
+        if self._formatting or (self.features and (not ex_iterable.is_typed or ex_iterable.features != self.features)):
             ex_iterable = FormattedExamplesIterable(
                 ex_iterable,
                 formatting=self._formatting,

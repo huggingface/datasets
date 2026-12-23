@@ -70,6 +70,7 @@ from .utils import (
     require_jax,
     require_not_windows,
     require_numpy1_on_windows,
+    require_pil,
     require_polars,
     require_pyspark,
     require_tf,
@@ -4833,3 +4834,44 @@ def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(
         image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
         assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
         assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
+
+
+@require_pil
+def test_iterable_dataset_map_casts_outputs_to_features(tmp_path):
+    # https://github.com/huggingface/datasets/issues/9369
+    import PIL.Image
+
+    data = {"text": ["great movie", "awful plot"], "sentiment": ["pos", "neg"]}
+    features = Features(
+        {"text": Value("string"), "label": ClassLabel(names=["neg", "pos"]), "length": Value("float32")}
+    )
+
+    def preprocess(example):
+        return {"label": example["sentiment"], "length": len(example["text"])}
+
+    expected = Dataset.from_dict(data).map(preprocess, remove_columns=["sentiment"], features=features).to_list()
+    assert expected == [
+        {"text": "great movie", "label": 1, "length": 11.0},
+        {"text": "awful plot", "label": 0, "length": 10.0},
+    ]
+
+    ds = Dataset.from_dict(data).to_iterable_dataset().map(preprocess, remove_columns=["sentiment"], features=features)
+    assert ds.features == features
+    assert list(ds) == expected
+    assert list(ds.filter(lambda example: True)) == expected
+    assert list(ds.map(lambda example: example)) == expected
+    batched = Dataset.from_dict(data).to_iterable_dataset()
+    batched = batched.map(
+        lambda batch: {"label": batch["sentiment"], "length": [len(text) for text in batch["text"]]},
+        batched=True,
+        remove_columns=["sentiment"],
+        features=features,
+    )
+    assert list(batched) == expected
+
+    image_path = str(tmp_path / "0.png")
+    PIL.Image.new("RGB", (4, 4)).save(image_path)
+    image_features = Features({"file": Value("string"), "image": Image()})
+    ds = Dataset.from_dict({"file": [image_path]}).to_iterable_dataset()
+    ds = ds.map(lambda example: {"image": example["file"]}, features=image_features)
+    assert isinstance(next(iter(ds))["image"], PIL.Image.Image)
