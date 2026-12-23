@@ -506,6 +506,13 @@ class ArrowExamplesIterable(_BaseExamplesIterable):
         return _number_of_shards_in_gen_kwargs(self.kwargs)
 
 
+def _table_from_batches(batches: list[pa.RecordBatch]) -> pa.Table:
+    first_schema = batches[0].schema
+    if all(batch.schema.equals(first_schema) for batch in batches[1:]):
+        return pa.Table.from_batches(batches)
+    return pa.concat_tables([pa.Table.from_batches([batch]) for batch in batches], promote_options="permissive")
+
+
 class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -561,7 +568,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
         if self.batch_size <= 0:
             if self._state_dict and self._state_dict["batch_idx"] > 0:
                 return
-            all_pa_table = pa.concat_tables([pa_table for _, pa_table in iterator])
+            all_pa_table = pa.concat_tables([pa_table for _, pa_table in iterator], promote_options="permissive")
             if self._state_dict:
                 self._state_dict["batch_idx"] = 1
             yield "all", all_pa_table
@@ -606,7 +613,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                         self._state_dict["batch_idx"] += 1
                         self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_checkpoint
                         self._state_dict["cropped_chunk_length"] = 0
-                    yield new_key, pa.Table.from_batches(chunks_buffer)
+                    yield new_key, _table_from_batches(chunks_buffer)
                     keys_buffer = []
                     chunks_buffer = []
                     chunks_buffer_size = 0
@@ -623,7 +630,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                         self._state_dict["batch_idx"] += 1
                         self._state_dict["num_chunks_since_previous_state"] = num_chunks_since_checkpoint
                         self._state_dict["cropped_chunk_length"] = cropped_chunk_length
-                    yield new_key, pa.Table.from_batches(chunks_buffer)
+                    yield new_key, _table_from_batches(chunks_buffer)
                     keys_buffer = [f"{key}[{cropped_chunk_length}:]"]
                     chunks_buffer = [chunk.slice(cropped_chunk_length, len(chunk) - cropped_chunk_length)]
                     chunks_buffer_size = len(chunk) - cropped_chunk_length
@@ -640,7 +647,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
                 self._state_dict["batch_idx"] += 1
                 self._state_dict["num_chunks_since_previous_state"] = 0
                 self._state_dict["cropped_chunk_length"] = 0
-            yield new_key, pa.Table.from_batches(chunks_buffer)
+            yield new_key, _table_from_batches(chunks_buffer)
 
         if self.drop_last_batch and self._state_dict:
             # Exhaustion consumes the discarded tail as well as the yielded batches.
