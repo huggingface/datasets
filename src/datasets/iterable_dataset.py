@@ -4865,7 +4865,7 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._ex_iterable.iter_arrow is not None:
+        if self._ex_iterable.iter_arrow is not None or (self._formatting and self._formatting.is_table):
             return (
                 self.with_format("arrow")
                 .map(
@@ -4999,6 +4999,53 @@ class IterableDataset(DatasetInfoMixin):
         else:
             table = pa.concat_tables(list(self.with_format("arrow").iter(batch_size=1000)))
             return Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """Export the iterable dataset as an Arrow C Stream PyCapsule.
+
+        Implements the Arrow PyCapsule interface so Arrow-aware libraries
+        (such as PyArrow, Polars, or DuckDB) can consume the dataset lazily
+        as a stream of record batches.
+
+        Args:
+            requested_schema (`PyCapsule`, *optional*):
+                An ArrowSchema PyCapsule representing the schema requested by
+                the consumer, or `None`.
+
+        Returns:
+            `PyCapsule`: An ArrowArrayStream PyCapsule.
+        """
+        if self.features is not None:
+            features = self.features
+            schema = features.arrow_schema
+            tables = self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        elif self._ex_iterable.is_typed:
+            resolved = self._resolve_features()
+            features = resolved.features
+            schema = features.arrow_schema
+            tables = resolved.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        else:
+            arrow_iter = iter(self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE))
+            first_table = None
+            for candidate in arrow_iter:
+                if candidate.num_columns > 0 or candidate.num_rows > 0:
+                    first_table = candidate
+                    break
+            if first_table is None:
+                return pa.RecordBatchReader.from_batches(pa.schema([]), ()).__arrow_c_stream__(requested_schema)
+            features = Features.from_arrow_schema(first_table.schema)
+            schema = features.arrow_schema
+            tables = itertools.chain([first_table], arrow_iter)
+
+        def _iter_batches() -> Iterator[pa.RecordBatch]:
+            for table in tables:
+                if table.num_rows == 0:
+                    continue
+                if not table.schema.equals(schema, check_metadata=False):
+                    table = cast_table_to_features(table, features)
+                yield from table.to_batches()
+
+        return pa.RecordBatchReader.from_batches(schema, _iter_batches()).__arrow_c_stream__(requested_schema)
 
     def to_csv(
         self,
