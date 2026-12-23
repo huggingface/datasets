@@ -140,6 +140,9 @@ class Pdf:
         if token_per_repo_id is None:
             token_per_repo_id = {}
 
+        if isinstance(value, pdfplumber.pdf.PDF):
+            return value  # decoding is idempotent: a value that is already a pdf is returned as is
+
         path, bytes_ = value["path"], value["bytes"]
         if bytes_ is None:
             if path is None:
