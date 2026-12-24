@@ -1,5 +1,8 @@
+import bz2
 import csv
+import gzip
 import io
+import lzma
 import os
 
 import fsspec
@@ -9,6 +12,55 @@ from datasets import Dataset, DatasetDict, Features, NamedSplit, Value
 from datasets.io.csv import CsvDatasetReader, CsvDatasetWriter
 
 from ..utils import assert_arrow_memory_doesnt_increase, assert_arrow_memory_increases
+
+
+@pytest.mark.parametrize("num_proc", [None, 2])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("infer", [False, True])
+@pytest.mark.parametrize(
+    "compression, extension, decompress",
+    [("gzip", "gz", gzip.decompress), ("bz2", "bz2", bz2.decompress), ("xz", "xz", lzma.decompress)],
+)
+def test_dataset_to_csv_compression(num_proc, empty, infer, compression, extension, decompress, tmp_path):
+    dataset = Dataset.from_dict({"text": ["alpha", "beta", "gamma"]})
+    if empty:
+        dataset = dataset.select([])
+    output_csv = tmp_path / f"out.csv.{extension}"
+    kwargs = {} if infer else {"compression": compression}
+    written = dataset.to_csv(output_csv, batch_size=1, num_proc=num_proc, lineterminator="\n", **kwargs)
+    expected = b"text\n" if empty else b"text\nalpha\nbeta\ngamma\n"
+    assert decompress(output_csv.read_bytes()) == expected
+    assert written == len(expected)
+
+
+def test_dataset_to_csv_compression_none(tmp_path):
+    output_csv = tmp_path / "out.csv.gz"
+    Dataset.from_dict({"text": ["alpha"]}).to_csv(output_csv, compression=None, lineterminator="\n")
+    assert output_csv.read_bytes() == b"text\nalpha\n"
+
+
+def test_dataset_to_csv_compression_fsspec(mockfs):
+    output_csv = "mock://out.csv.gz"
+    Dataset.from_dict({"text": ["alpha"]}).to_csv(
+        output_csv, storage_options=mockfs.storage_options, lineterminator="\n"
+    )
+    with fsspec.open(output_csv, "rb", **mockfs.storage_options) as buffer:
+        assert gzip.decompress(buffer.read()) == b"text\nalpha\n"
+
+
+def test_dataset_to_csv_compression_buffer():
+    with io.BytesIO() as buffer:
+        with pytest.raises(NotImplementedError, match="not supported when writing to a buffer"):
+            Dataset.from_dict({"text": ["alpha"]}).to_csv(buffer, compression="gzip")
+        assert not buffer.closed
+        assert buffer.getvalue() == b""
+
+
+def test_dataset_to_csv_compression_unsupported(tmp_path):
+    output_csv = tmp_path / "out.csv.zip"
+    with pytest.raises(NotImplementedError, match="does not support zip compression"):
+        Dataset.from_dict({"text": ["alpha"]}).to_csv(output_csv, compression="zip")
+    assert not output_csv.exists()
 
 
 @pytest.mark.parametrize("num_proc", [None, 2])
