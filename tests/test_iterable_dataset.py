@@ -4837,3 +4837,30 @@ def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(
         image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
         assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
         assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
+
+
+def test_interleave_datasets_shuffle_multi_shard_stopping_strategy():
+    def make_source(name, sizes):
+        def gen(shards):
+            for k, size in shards:
+                for i in range(size):
+                    yield {"src": name, "row": f"{k}-{i}"}
+
+        return IterableDataset.from_generator(gen, gen_kwargs={"shards": list(enumerate(sizes))}), sum(sizes)
+
+    a, na = make_source("A", [90, 120, 80, 110])
+    b, nb = make_source("B", [100, 75, 130, 95])
+    ds = interleave_datasets([a, b], probabilities=[0.5, 0.5], seed=0, stopping_strategy="first_exhausted").shuffle(
+        seed=0, buffer_size=64
+    )
+    rows = list(ds)
+    a_count = sum(1 for r in rows if r["src"] == "A")
+    b_count = sum(1 for r in rows if r["src"] == "B")
+    assert a_count == na or b_count == nb
+
+    ds_unbuffered = interleave_datasets([make_source("A", [50, 50, 50, 50])[0], make_source("B", [50, 50, 50, 50])[0]], probabilities=[0.5, 0.5], seed=0).shuffle(
+        seed=0, buffer_size=1
+    )
+    order = "".join(r["src"] for r in ds_unbuffered.take(80))
+    blocks = [order[i : i + 4] for i in range(0, 80, 4)]
+    assert sum(len(set(block)) == 1 for block in blocks) < len(blocks) // 2
