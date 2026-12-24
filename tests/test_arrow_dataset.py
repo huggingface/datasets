@@ -5665,3 +5665,43 @@ def test_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_
         image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
         assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
         assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
+
+
+@pytest.mark.parametrize("feature_factory", [List, LargeList])
+def test_align_labels_with_mapping_list_and_large_list(feature_factory):
+    from datasets.features import LargeList as LargeListFeature
+
+    features = Features({"labels": feature_factory(ClassLabel(names=["cat", "dog", "bird"]))})
+    ds = Dataset.from_dict({"labels": [[0, 1], [2, -1], [None], None]}, features=features)
+    label2id = {"BIRD": 0, "CAT": 1, "DOG": 2}
+
+    aligned = ds.align_labels_with_mapping(label2id, "labels")
+    assert aligned["labels"][:] == [[1, 2], [0, -1], [None], None]
+    assert isinstance(aligned.features["labels"], LargeListFeature if feature_factory is LargeListFeature else List)
+    assert aligned.features["labels"].feature.names == ["BIRD", "CAT", "DOG"]
+
+
+def test_align_labels_with_mapping_fixed_length_list():
+    features = Features({"labels": List(ClassLabel(names=["cat", "dog", "bird"]), length=2)})
+    ds = Dataset.from_dict({"labels": [[0, 2], [1, 0]]}, features=features)
+    label2id = {"BIRD": 0, "CAT": 1, "DOG": 2}
+
+    aligned = ds.align_labels_with_mapping(label2id, "labels")
+    assert aligned["labels"][:] == [[1, 0], [2, 1]]
+    assert aligned.features["labels"] == List(ClassLabel(names=["BIRD", "CAT", "DOG"]), length=2)
+
+
+def test_align_labels_with_mapping_unlabeled_sentinel_and_none():
+    features = Features({"label": ClassLabel(names=["entailment", "neutral", "contradiction"])})
+    ds = Dataset.from_dict({"label": [0, 1, 2, -1, None]}, features=features)
+    label2id = {"CONTRADICTION": 0, "NEUTRAL": 1, "ENTAILMENT": 2}
+
+    aligned = ds.align_labels_with_mapping(label2id, "label")
+    assert aligned["label"][:] == [2, 1, 0, -1, None]
+    assert aligned.features["label"].names == ["CONTRADICTION", "NEUTRAL", "ENTAILMENT"]
+
+
+def test_align_labels_with_mapping_invalid_feature_type():
+    ds = Dataset.from_dict({"label": [0, 1]}, features=Features({"label": Value("int64")}))
+    with pytest.raises(ValueError, match="Aligning labels with a mapping is only supported"):
+        ds.align_labels_with_mapping({"a": 0, "b": 1}, "label")
