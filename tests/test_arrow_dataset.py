@@ -1953,6 +1953,41 @@ class BaseDatasetTest(TestCase):
                             self.assertListEqual(columns_names[1:], mapped_dset.column_names)
                             assert_arrow_metadata_are_synced_with_dataset_features(mapped_dset)
 
+    def test_map_empty_dataset_keeps_new_columns(self, in_memory):
+        # A filter that matches nothing is a normal preprocessing outcome. Mapping that
+        # empty split must still add the same columns as mapping a non-empty split.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir) as dset:
+                empty_dset = dset.filter(lambda _: False)
+                self.assertEqual(len(empty_dset), 0)
+
+                mapped_empty = empty_dset.map(lambda x: {"name": x["filename"]})
+                self.assertEqual(len(mapped_empty), 0)
+                self.assertIn("name", mapped_empty.column_names)
+                self.assertDictEqual(
+                    mapped_empty.features,
+                    Features({"filename": Value("string"), "name": Value("string")}),
+                )
+                assert_arrow_metadata_are_synced_with_dataset_features(mapped_empty)
+
+                mapped_empty_batched = empty_dset.map(lambda batch: {"name": list(batch["filename"])}, batched=True)
+                self.assertEqual(len(mapped_empty_batched), 0)
+                self.assertIn("name", mapped_empty_batched.column_names)
+
+                mapped_empty_with_features = empty_dset.map(
+                    lambda x: {"name": x["filename"]},
+                    features=Features({"filename": Value("string"), "name": Value("string")}),
+                )
+                self.assertDictEqual(
+                    mapped_empty_with_features.features,
+                    Features({"filename": Value("string"), "name": Value("string")}),
+                )
+
+                dataset_dict = DatasetDict({"train": dset, "test": empty_dset})
+                mapped_dict = dataset_dict.map(lambda x: {"name": x["filename"]})
+                self.assertEqual(mapped_dict["train"].column_names, mapped_dict["test"].column_names)
+                self.assertIn("name", mapped_dict["test"].column_names)
+
     def test_map_stateful_callable(self, in_memory):
         # be sure that the state of the map callable is unaffected
         # before processing the dataset examples

@@ -654,6 +654,42 @@ def _check_valid_indices_value(index, size):
         raise IndexError(f"Index {index} out of range for dataset of size {size}.")
 
 
+def _dummy_value_for_arrow_type(arrow_type: pa.DataType):
+    """Return a placeholder value compatible with `arrow_type` for schema inference."""
+    if isinstance(arrow_type, pa.ExtensionType):
+        arrow_type = arrow_type.storage_type
+    if pa.types.is_dictionary(arrow_type):
+        return _dummy_value_for_arrow_type(arrow_type.value_type)
+    if pa.types.is_boolean(arrow_type):
+        return False
+    if pa.types.is_integer(arrow_type):
+        return 0
+    if pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+        return 0.0
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type) or pa.types.is_string_view(arrow_type):
+        return ""
+    if (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_fixed_size_binary(arrow_type)
+        or pa.types.is_binary_view(arrow_type)
+    ):
+        return b""
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        size = arrow_type.list_size if pa.types.is_fixed_size_list(arrow_type) else 0
+        return [_dummy_value_for_arrow_type(arrow_type.value_type)] * size
+    if pa.types.is_struct(arrow_type):
+        return {field.name: _dummy_value_for_arrow_type(field.type) for field in arrow_type}
+    if pa.types.is_map(arrow_type):
+        return []
+    return None
+
+
 class NonExistentDatasetError(Exception):
     """Used when we expect the existence of a dataset"""
 
@@ -3300,6 +3336,82 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         cache_file_path = os.path.join(cache_directory, cache_file_name)
         return cache_file_path
 
+    def _dummy_dataset_for_map_schema(self) -> "Dataset":
+        dummy_mapping = {
+            column_name: [_dummy_value_for_arrow_type(self.data.schema.field(column_name).type)]
+            for column_name in self.column_names
+        }
+        dummy_table = InMemoryTable.from_pydict(dummy_mapping, schema=self.data.schema.remove_metadata())
+        return Dataset(dummy_table, info=self.info.copy(), split=self.split)
+
+    def _map_empty_dataset(
+        self,
+        function: Optional[Callable] = None,
+        with_indices: bool = False,
+        with_rank: bool = False,
+        input_columns: Optional[Union[str, list[str]]] = None,
+        batched: bool = False,
+        batch_size: Optional[int] = 1000,
+        remove_columns: Optional[Union[str, list[str]]] = None,
+        writer_batch_size: Optional[int] = 1000,
+        features: Optional[Features] = None,
+        disable_nullable: bool = False,
+        fn_kwargs: Optional[dict] = None,
+        new_fingerprint: Optional[str] = None,
+        desc: Optional[str] = None,
+        try_original_type: Optional[bool] = True,
+        on_mixed_types: Optional[Literal["use_json"]] = "use_json",
+    ) -> "Dataset":
+        """Infer the mapped schema of an empty dataset by mapping a one-row stand-in."""
+        map_kwargs = {
+            "function": function,
+            "with_indices": with_indices,
+            "with_rank": with_rank,
+            "input_columns": input_columns,
+            "batched": batched,
+            "batch_size": batch_size,
+            "drop_last_batch": False,
+            "remove_columns": remove_columns,
+            "keep_in_memory": True,
+            "load_from_cache_file": False,
+            "writer_batch_size": writer_batch_size,
+            "features": features,
+            "disable_nullable": disable_nullable,
+            "fn_kwargs": fn_kwargs,
+            "num_proc": None,
+            "desc": desc,
+            "try_original_type": try_original_type,
+            "on_mixed_types": on_mixed_types,
+        }
+
+        prototypes = []
+        try:
+            prototypes.append(self._dummy_dataset_for_map_schema())
+        except Exception:
+            pass
+        if self.data.num_rows > 0:
+            prototypes.append(Dataset(self.data.slice(0, 1), info=self.info.copy(), split=self.split))
+
+        last_error = None
+        mapped_prototype = None
+        for prototype in prototypes:
+            try:
+                mapped_prototype = prototype.map(**map_kwargs)
+                break
+            except Exception as error:
+                last_error = error
+        if mapped_prototype is None:
+            if last_error is not None:
+                raise last_error
+            raise ValueError("Unable to infer the output schema of `map` on an empty dataset.")
+
+        return Dataset(
+            mapped_prototype.data.slice(0, 0),
+            info=mapped_prototype.info.copy(),
+            split=self.split,
+            fingerprint=new_fingerprint,
+        )
+
     @transmit_format
     def map(
         self,
@@ -3455,8 +3567,31 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         if fields != {"rank", "num_proc"}:
             raise ValueError(f"suffix_template must contain exactly the fields 'rank' and 'num_proc', got: {fields}")
 
-        # If the array is empty we do nothing (but we make sure to handle an empty indices mapping and remove the requested columns anyway)
+        # If the array is empty we still infer the mapped schema when a function or output
+        # features are provided. Otherwise adding columns would be skipped, so a split that
+        # `filter` reduced to zero rows would not match the schema of a non-empty split.
         if len(self) == 0:
+            if function is not None or features is not None:
+                try:
+                    return self._map_empty_dataset(
+                        function=function,
+                        with_indices=with_indices,
+                        with_rank=with_rank,
+                        input_columns=input_columns,
+                        batched=batched,
+                        batch_size=batch_size,
+                        remove_columns=remove_columns,
+                        writer_batch_size=writer_batch_size,
+                        features=features,
+                        disable_nullable=disable_nullable,
+                        fn_kwargs=fn_kwargs,
+                        new_fingerprint=new_fingerprint,
+                        desc=desc,
+                        try_original_type=try_original_type,
+                        on_mixed_types=on_mixed_types,
+                    )
+                except Exception:
+                    pass
             if self._indices is not None:  # empty indices mapping
                 self = Dataset(
                     self.data.slice(0, 0),
