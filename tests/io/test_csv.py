@@ -1,11 +1,14 @@
 import csv
 import io
 import os
+from datetime import timedelta
 
 import fsspec
+import pyarrow as pa
 import pytest
 
 from datasets import Dataset, DatasetDict, Features, NamedSplit, Value
+from datasets.exceptions import DatasetGenerationError
 from datasets.io.csv import CsvDatasetReader, CsvDatasetWriter
 
 from ..utils import assert_arrow_memory_doesnt_increase, assert_arrow_memory_increases
@@ -63,6 +66,80 @@ def test_dataset_from_csv_features(features, csv_path, tmp_path):
     )
     dataset = CsvDatasetReader(csv_path, features=features, cache_dir=cache_dir).read()
     _check_csv_dataset(dataset, expected_features)
+
+
+def test_dataset_from_csv_duration_roundtrip(tmp_path):
+    dataset = Dataset.from_dict(
+        {
+            "step": ["load", "wait", "finish"],
+            "elapsed": [timedelta(microseconds=2345678), None, timedelta(milliseconds=-14)],
+        }
+    )
+    path = tmp_path / "timings.csv"
+    dataset.to_csv(path)
+
+    result = Dataset.from_csv(str(path), features=dataset.features)
+
+    assert result.features == dataset.features
+    assert result.to_dict() == dataset.to_dict()
+
+
+@pytest.mark.parametrize("unit, per_second", [("s", 1), ("ms", 1000), ("us", 10**6), ("ns", 10**9)])
+@pytest.mark.parametrize("chunksize", [1, 10_000])
+def test_dataset_from_csv_duration_ticks(tmp_path, unit, per_second, chunksize):
+    path = tmp_path / "ticks.csv"
+    path.write_text(
+        'elapsed\n" \t+1000000000 "\n" -1000000000\t"\nNA\n0 days 00:00:01\n'
+        '9223372036854775807\n""\n-9223372036854775808\n"  NaT\t"\n-1 days +23:59:59\n',
+        encoding="utf-8",
+    )
+    features = Features({"elapsed": Value(f"duration[{unit}]")})
+    result = Dataset.from_csv(str(path), features=features, chunksize=chunksize)
+    assert result.data.column("elapsed").type == pa.duration(unit)
+    assert result.data.column("elapsed").cast(pa.int64()).to_pylist() == [
+        10**9,
+        -(10**9),
+        None,
+        per_second,
+        2**63 - 1,
+        None,
+        -(2**63),
+        None,
+        -per_second,
+    ]
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+def test_dataset_from_csv_long_duration_roundtrip(tmp_path, unit):
+    features = Features({"elapsed": Value(f"duration[{unit}]")})
+    original = Dataset.from_dict(
+        {"elapsed": [timedelta(days=120000), None, timedelta(days=-120000, seconds=1)]}, features=features
+    )
+    path = tmp_path / "timings.csv"
+    original.to_csv(path)
+    result = Dataset.from_csv(str(path), features=features)
+    assert result.data.column("elapsed").equals(original.data.column("elapsed"))
+
+
+@pytest.mark.parametrize(
+    "unit, text",
+    [
+        ("ns", "106751 days 23:47:16.854775808"),  # int64 max + 1, not NaT
+        ("ns", "106751 days 23:47:16.854775809"),  # must not wrap to a negative value
+        ("ns", "-106752 days +00:12:43.145224191"),  # int64 min - 1
+        ("s", "9223372036854775808"),
+        ("ms", "120000 days 00:00:00.000001"),  # not an exact millisecond
+        ("us", "not a duration"),
+        ("s", "P1DT2H"),  # not a writer spelling
+        ("s", "1 day 2 hours"),
+    ],
+)
+def test_dataset_from_csv_invalid_duration(tmp_path, unit, text):
+    path = tmp_path / "invalid.csv"
+    path.write_text(f"elapsed\n{text}\n", encoding="utf-8")
+    with pytest.raises(DatasetGenerationError) as exc_info:
+        Dataset.from_csv(str(path), features=Features({"elapsed": Value(f"duration[{unit}]")}))
+    assert isinstance(exc_info.value.__cause__, (ValueError, OverflowError))
 
 
 @pytest.mark.parametrize("split", [None, NamedSplit("train"), "train", "test"])

@@ -1,8 +1,10 @@
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Union
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import datasets
 import datasets.config
@@ -19,6 +21,41 @@ _PANDAS_READ_CSV_DEPRECATED_PARAMETERS = ["warn_bad_lines", "error_bad_lines", "
 _PANDAS_READ_CSV_NEW_1_3_0_PARAMETERS = ["encoding_errors", "on_bad_lines"]
 _PANDAS_READ_CSV_NEW_2_0_0_PARAMETERS = ["date_format"]
 _PANDAS_READ_CSV_DEPRECATED_2_2_0_PARAMETERS = ["verbose"]
+
+
+_INTEGER_TICKS = r"^[+-]?[0-9]+$"
+# pandas.to_csv writes days plus an optional nonnegative clock ("-1 days +23:59:59" is -1 second).
+_CSV_DURATION = re.compile(
+    r"([+-]?[0-9]+) days?(?: \+?([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]{1,9}))?)?"
+)
+_NS_PER_TICK = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
+def _parse_duration_ticks(value, unit):
+    if value is None or value.lower() in ("", "nat", "nan"):
+        return None
+    if re.fullmatch(_INTEGER_TICKS, value):
+        return int(value)
+    match = _CSV_DURATION.fullmatch(value)
+    if match is None:
+        raise ValueError(f"Expected integer ticks or a day-based CSV duration, got {value!r}")
+    days, hours, minutes, seconds, fraction = match.groups()
+    # The day component can exceed int64 nanoseconds even if the final duration fits.
+    seconds = int(days) * 86400 + int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(seconds or 0)
+    ns = seconds * 10**9 + int((fraction or "0").ljust(9, "0"))
+    ticks, remainder = divmod(ns, _NS_PER_TICK[unit])
+    if remainder:
+        raise ValueError(f"Duration {value!r} is not an exact number of {unit} ticks")
+    return ticks
+
+
+def _parse_csv_duration(column, unit):
+    column = pc.utf8_trim_whitespace(column)
+    if pc.all(pc.match_substring_regex(column, _INTEGER_TICKS)).as_py():
+        # Arrow's checked integer cast does not accept a leading plus sign.
+        return pc.replace_substring_regex(column, r"^\+", "").cast(pa.int64()).cast(pa.duration(unit))
+    ticks = (_parse_duration_ticks(value, unit) for value in column.to_pylist())
+    return pa.array(ticks, type=pa.duration(unit))
 
 
 @dataclass
@@ -182,10 +219,15 @@ class Csv(datasets.ArrowBasedBuilder):
 
     def _generate_tables(self, base_files, files_iterables):
         schema = self.config.features.arrow_schema if self.config.features else None
+        duration_columns = (
+            {field.name: field.type.unit for field in schema if pa.types.is_duration(field.type)}
+            if schema is not None
+            else {}
+        )
         # dtype allows reading an int column as str
         dtype = (
             {
-                name: dtype.to_pandas_dtype() if not require_storage_cast(feature) else object
+                name: object if name in duration_columns or require_storage_cast(feature) else dtype.to_pandas_dtype()
                 for name, dtype, feature in zip(schema.names, schema.types, self.config.features.values())
             }
             if schema is not None
@@ -197,6 +239,12 @@ class Csv(datasets.ArrowBasedBuilder):
                 try:
                     for batch_idx, df in enumerate(csv_file_reader):
                         pa_table = pa.Table.from_pandas(df)
+                        # read_csv cannot parse duration strings via a NumPy timedelta64 dtype.
+                        for name, unit in duration_columns.items():
+                            column = pa_table[name]
+                            if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+                                duration = _parse_csv_duration(column, unit)
+                                pa_table = pa_table.set_column(pa_table.schema.get_field_index(name), name, duration)
                         # Uncomment for debugging (will print the Arrow table size and elements)
                         # logger.warning(f"pa_table: {pa_table} num rows: {pa_table.num_rows}")
                         # logger.warning('\n'.join(str(pa_table.slice(i, 1).to_pydict()) for i in range(pa_table.num_rows)))
