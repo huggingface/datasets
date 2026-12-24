@@ -1,6 +1,7 @@
 import csv
 import io
 import os
+from datetime import timedelta
 
 import fsspec
 import pytest
@@ -63,6 +64,22 @@ def test_dataset_from_csv_features(features, csv_path, tmp_path):
     )
     dataset = CsvDatasetReader(csv_path, features=features, cache_dir=cache_dir).read()
     _check_csv_dataset(dataset, expected_features)
+
+
+def test_dataset_from_csv_duration_roundtrip(tmp_path):
+    dataset = Dataset.from_dict(
+        {
+            "step": ["load", "wait", "finish"],
+            "elapsed": [timedelta(microseconds=2345678), None, timedelta(milliseconds=-14)],
+        }
+    )
+    path = tmp_path / "timings.csv"
+    dataset.to_csv(path)
+
+    result = Dataset.from_csv(str(path), features=dataset.features)
+
+    assert result.features == dataset.features
+    assert result.to_dict() == dataset.to_dict()
 
 
 @pytest.mark.parametrize("split", [None, NamedSplit("train"), "train", "test"])

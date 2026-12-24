@@ -182,10 +182,15 @@ class Csv(datasets.ArrowBasedBuilder):
 
     def _generate_tables(self, base_files, files_iterables):
         schema = self.config.features.arrow_schema if self.config.features else None
+        duration_columns = (
+            {field.name: field.type.unit for field in schema if pa.types.is_duration(field.type)}
+            if schema is not None
+            else {}
+        )
         # dtype allows reading an int column as str
         dtype = (
             {
-                name: dtype.to_pandas_dtype() if not require_storage_cast(feature) else object
+                name: object if name in duration_columns or require_storage_cast(feature) else dtype.to_pandas_dtype()
                 for name, dtype, feature in zip(schema.names, schema.types, self.config.features.values())
             }
             if schema is not None
@@ -196,6 +201,13 @@ class Csv(datasets.ArrowBasedBuilder):
                 csv_file_reader = pd.read_csv(file, iterator=True, dtype=dtype, **self.config.pd_read_csv_kwargs)
                 try:
                     for batch_idx, df in enumerate(csv_file_reader):
+                        # read_csv cannot parse duration strings via a NumPy timedelta64 dtype.
+                        for name, unit in duration_columns.items():
+                            values = df[name]
+                            if pd.api.types.infer_dtype(values, skipna=True) in ("string", "empty"):
+                                # Integer fields are ticks in the declared unit, not necessarily nanoseconds.
+                                values = values.replace(r"^([+-]?[0-9]+)$", rf"\g<1>{unit}", regex=True)
+                                df[name] = pd.to_timedelta(values)
                         pa_table = pa.Table.from_pandas(df)
                         # Uncomment for debugging (will print the Arrow table size and elements)
                         # logger.warning(f"pa_table: {pa_table} num rows: {pa_table.num_rows}")
