@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import inspect
 import itertools
+import os
 import re
 import sys
 import tempfile
@@ -509,7 +510,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
         ex_iterable: _BaseExamplesIterable,
-        batch_size: Optional[int],
+        batch_size: int,
         drop_last_batch: bool = False,
         force_convert_to_arrow: bool = False,
     ):
@@ -557,7 +558,7 @@ class RebatchedArrowExamplesIterable(_BaseExamplesIterable):
             raise RuntimeError(
                 "_iter_arrow is not available in RebatchedArrowExamplesIterable, use an examples iterable that implements _iter_arrow() or pass force_convert_to_arrow=True"
             )
-        if self.batch_size is None or self.batch_size <= 0:
+        if self.batch_size <= 0:
             if self._state_dict and self._state_dict["batch_idx"] > 0:
                 return
             all_pa_table = pa.concat_tables([pa_table for _, pa_table in iterator])
@@ -1393,6 +1394,95 @@ def _table_output_to_arrow(output) -> pa.Table:
     return output
 
 
+class _AsyncMapLoopCache:
+    """One event loop per (process, thread), reused across the iterations of an async map step.
+
+    A loop cannot be shared between processes (its epoll/kqueue fd is not valid in a forked child, so a DataLoader
+    worker needs its own) nor run by several threads at once, hence the (process, thread) key. Keeping the loop
+    alive instead of creating a new one per iteration lets an async map function hold asyncio objects across two
+    "iter()" calls: an asyncio.Semaphore, Lock, Event, Queue or an aiohttp session binds itself to the loop of its
+    first use and then refuses to run from any other one.
+
+    The loops live as long as this cache. Since derived datasets and per-epoch/per-worker copies share it (they are
+    shallow copies), it dies with the last of them, which is when the loops are closed.
+    """
+
+    def __init__(self) -> None:
+        self._loops: dict[tuple[int, int], asyncio.AbstractEventLoop] = {}
+
+    def get_or_create(self) -> tuple[asyncio.AbstractEventLoop, bool]:
+        """Return the loop to run one iteration in, and whether to close it once the iteration is over."""
+        key = (os.getpid(), threading.get_ident())
+        loop = self._loops.get(key)
+        if loop is not None:
+            if not loop.is_closed() and not loop.is_running():
+                return loop, False
+            if loop.is_running():
+                # Another live iteration of this same map step owns the loop: run this one in a loop of its own,
+                # and close it afterwards since nobody else can.
+                return asyncio.new_event_loop(), True
+            # Closed by whoever owned it: start over.
+            del self._loops[key]
+        loop = asyncio.new_event_loop()
+        self._loops[key] = loop
+        return loop, False
+
+    def __getstate__(self) -> dict:
+        # Event loops do not pickle, and would not survive a fork anyway: every process starts with its own.
+        return {"_loops": {}}
+
+    def __del__(self) -> None:
+        try:
+            for (pid, _), loop in list(self._loops.items()):
+                # A forked child inherits the parent's loops but must not close them.
+                if pid == os.getpid() and not loop.is_closed():
+                    loop.close()
+            self._loops.clear()
+        except Exception:
+            # "__del__" also runs during interpreter shutdown, where asyncio may no longer be usable.
+            pass
+
+
+def _shutdown_async_map_tasks(
+    loop: asyncio.AbstractEventLoop, tasks: list[asyncio.Task], *, close_loop: bool = False
+) -> None:
+    """Cancel the tasks still in flight from an async map, and close the event loop if it is not reused.
+
+    This must run whenever the iterator stops for any reason: an exception, a KeyboardInterrupt, or a simple
+    "break"/"return" in the consumer. The last case closes the generator with a GeneratorExit (a BaseException that
+    is neither an Exception nor a KeyboardInterrupt), and asyncio then logs one
+    "Task was destroyed but it is pending!" error per leftover task when they are garbage collected.
+    """
+    pending = [task for task in tasks if not task.done()]
+    # A finished task keeps its exception alive until someone retrieves it: asyncio logs one
+    # "Task exception was never retrieved" traceback per task once the task is garbage collected. Only the
+    # first failure reaches the consumer (it comes out of run_until_complete), so the others would bury it
+    # under one identical traceback per in-flight example. Retrieve them here and log them at debug level.
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.debug(f"Async map task failed: {error!r}", exc_info=error)
+    tasks.clear()
+    if pending:
+        logger.debug(f"Canceling {len(pending)} async tasks.")
+        for task in pending:
+            task.cancel(msg="End of async iteration")
+        # A canceled task only becomes done once the loop runs it again, and it keeps its resources (and the ones
+        # held by the sub-tasks it awaits) alive until then. "is_running" covers the case where the consumer
+        # abandoned the iterator from inside the loop itself: the tasks cannot be drained here, so leave the loop
+        # to whoever runs it.
+        if not loop.is_running():
+            try:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Tasks canceled.")
+    # Only a loop that no other iteration can pick up is closed here: it keeps its resources (epoll fd, threads)
+    # from leaking. The ones kept in the loop cache are reused by the next iteration and closed with the dataset.
+    if close_loop and not loop.is_running() and not loop.is_closed():
+        loop.close()
+
+
 class MappedExamplesIterable(_BaseExamplesIterable):
     def __init__(
         self,
@@ -1433,7 +1523,9 @@ class MappedExamplesIterable(_BaseExamplesIterable):
         # sanity checks
         if formatting and formatting.is_table:
             # batch_size should match for iter_arrow
-            if not isinstance(ex_iterable, RebatchedArrowExamplesIterable):
+            if batched and batch_size is None:
+                pass
+            elif not isinstance(ex_iterable, RebatchedArrowExamplesIterable):
                 raise ValueError(
                     f"The {formatting.format_type.capitalize()}-formatted {type(self).__name__} has underlying iterable "
                     f"that is a {type(ex_iterable).__name__} instead of a RebatchedArrowExamplesIterable."
@@ -1451,6 +1543,8 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                 )
         # to enable graceful ends
         self._owned_loops_and_tasks: list[tuple[asyncio.AbstractEventLoop, list[asyncio.Task]]] = []
+        # event loops reused across the iterations of this async map step (see _AsyncMapLoopCache)
+        self._async_map_loops = _AsyncMapLoopCache()
 
     @property
     def iter_arrow(self):
@@ -1605,12 +1699,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
         tasks: list[asyncio.Task] = []
         if inspect.iscoroutinefunction(self.function):
             try:
+                # A caller that already runs a loop owns it: borrow it, and leave it running.
                 loop = asyncio.get_running_loop()
+                close_loop = False
             except RuntimeError:
-                loop = asyncio.new_event_loop()
-            self._owned_loops_and_tasks.append((loop, tasks))
+                loop, close_loop = self._async_map_loops.get_or_create()
+            owned_loop_and_tasks = (loop, tasks)
+            self._owned_loops_and_tasks.append(owned_loop_and_tasks)
         else:
             loop = None
+            owned_loop_and_tasks = None
 
         def iter_outputs():
             nonlocal tasks, loop
@@ -1683,16 +1781,16 @@ class MappedExamplesIterable(_BaseExamplesIterable):
                     num_examples_to_skip -= 1
                     continue
                 yield key, transformed_example
-        except (Exception, KeyboardInterrupt):
-            if loop:
-                logger.debug(f"Canceling {len(tasks)} async tasks.")
-                for task in tasks:
-                    task.cancel(msg="KeyboardInterrupt")
-                try:
-                    loop.run_until_complete(asyncio.gather(*tasks))
-                except (asyncio.CancelledError, ValueError):
-                    logger.debug("Tasks canceled.")
-            raise
+        finally:
+            # "finally" and not "except (Exception, KeyboardInterrupt)": the generator also ends on a GeneratorExit
+            # when the consumer stops early ("break", "return", garbage collection), which must not leave tasks
+            # pending forever.
+            if loop is not None:
+                _shutdown_async_map_tasks(loop, tasks, close_loop=close_loop)
+                for i, entry in enumerate(self._owned_loops_and_tasks):
+                    if entry is owned_loop_and_tasks:
+                        del self._owned_loops_and_tasks[i]
+                        break
 
     def _iter_arrow(self, max_chunksize: Optional[int] = None) -> Iterator[tuple[Key, pa.Table]]:
         formatter: TableFormatter = get_formatter(self.formatting.format_type) if self.formatting else ArrowFormatter()
@@ -2864,6 +2962,8 @@ class IterableDataset(DatasetInfoMixin):
         >>> dataloader.load_state_dict(state_dict)  # uses ds.load_state_dict() under the hood
         ```
         """
+        # resume in the epoch the state was saved in
+        self.set_epoch(state_dict["epoch"])
         self._starting_state_dict = state_dict
 
     def __repr__(self):
@@ -2906,6 +3006,10 @@ class IterableDataset(DatasetInfoMixin):
         return self.num_shards
 
     def _iter_pytorch(self):
+        # The state was saved by this worker, so it only fits the ex_iterable once it is split between workers below.
+        # Keep it out of _prepare_ex_iterable_for_iteration(), where it doesn't match the shards (e.g. after shuffle()).
+        starting_state_dict = self._starting_state_dict
+        self._starting_state_dict = None
         ex_iterable = self._prepare_ex_iterable_for_iteration()
         # Fix for fsspec when using multiprocess to avoid hanging in the ML training loop. (only required for fsspec >= 0.9.0)
         # See https://github.com/fsspec/gcsfs/issues/379
@@ -2941,8 +3045,8 @@ class IterableDataset(DatasetInfoMixin):
                 "examples_iterable": ex_iterable._init_state_dict(),
                 "epoch": self.epoch,
             }
-            if self._starting_state_dict and self.epoch == self._starting_state_dict["epoch"]:
-                ex_iterable.load_state_dict(self._starting_state_dict["examples_iterable"])
+            if starting_state_dict and self.epoch == starting_state_dict["epoch"]:
+                ex_iterable.load_state_dict(starting_state_dict["examples_iterable"])
                 # re-point at the live ex_iterable state so progress tracking
                 self._state_dict["examples_iterable"] = ex_iterable._state_dict
 
@@ -3052,6 +3156,8 @@ class IterableDataset(DatasetInfoMixin):
             ex_iterable.load_state_dict(self._starting_state_dict["examples_iterable"])
             # re-point at the live ex_iterable state so progress tracking
             self._state_dict["examples_iterable"] = ex_iterable._state_dict
+            # resume once: the next pass over the dataset starts from the beginning again
+            self._starting_state_dict = None
         return ex_iterable
 
     def __iter__(self):
@@ -3724,6 +3830,7 @@ class IterableDataset(DatasetInfoMixin):
 
         If the function is asynchronous, then `map` will run your function in parallel, with up to one thousand simulatenous calls.
         It is recommended to use a `asyncio.Semaphore` in your function if you want to set a maximum number of operations that can run at the same time.
+        Each iteration runs the function in an event loop that the next iterations of the same `map` step reuse (within the same process and thread), so an `asyncio.Semaphore` or an `aiohttp.ClientSession` created outside of the function keeps working when you iterate the dataset again. Every process gets its own event loop though: with `num_workers>0` in a `DataLoader`, create those objects inside the function instead.
 
         Args:
             function (`Callable`, *optional*, defaults to `None`):
@@ -3832,16 +3939,17 @@ class IterableDataset(DatasetInfoMixin):
             )
             ex_iterable = RebatchedArrowExamplesIterable(
                 ex_iterable,
-                batch_size=batch_size if batched else 1,
+                batch_size=batch_size if batched and batch_size is not None else 1,
                 drop_last_batch=drop_last_batch,
                 force_convert_to_arrow=True,
             )
         else:
             if self._ex_iterable.iter_arrow:
                 if self._formatting or input_features:
-                    ex_iterable = RebatchedArrowExamplesIterable(
-                        self._ex_iterable, batch_size=batch_size if batched else 1, drop_last_batch=drop_last_batch
-                    )
+                    if not batched or batch_size is not None:
+                        ex_iterable = RebatchedArrowExamplesIterable(
+                            self._ex_iterable, batch_size=batch_size if batched else 1, drop_last_batch=drop_last_batch
+                        )
             if self._formatting or input_features:
                 # apply formatting after iter_arrow to avoid re-encoding the examples
                 ex_iterable = FormattedExamplesIterable(
@@ -3944,7 +4052,9 @@ class IterableDataset(DatasetInfoMixin):
                 token_per_repo_id=self._token_per_repo_id,
             )
             ex_iterable = RebatchedArrowExamplesIterable(
-                ex_iterable, batch_size=batch_size if batched else 1, force_convert_to_arrow=True
+                ex_iterable,
+                batch_size=batch_size if batched and batch_size is not None else 1,
+                force_convert_to_arrow=True,
             )
         elif self._info.features or self._formatting:
             if ex_iterable.iter_arrow:
@@ -3953,7 +4063,8 @@ class IterableDataset(DatasetInfoMixin):
                 # a table in full while emitting examples one at a time, so state_dict()
                 # records the shard position at the table end and resume skips every unemitted
                 # row of that table (mirrors `map`, see #8147).
-                ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size if batched else 1)
+                if not batched or batch_size is not None:
+                    ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size if batched else 1)
             ex_iterable = FormattedExamplesIterable(
                 ex_iterable,
                 formatting=self._formatting,
@@ -4064,7 +4175,8 @@ class IterableDataset(DatasetInfoMixin):
             ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size)
         if max_buffer_input_shards > 1:
             ex_iterable = InterleavedShardsExamplesIterable(ex_iterable, max_buffer_input_shards)
-        ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
+        if buffer_size > 1:
+            ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
         return IterableDataset(
             ex_iterable,
             info=self._info.copy(),
@@ -4075,6 +4187,9 @@ class IterableDataset(DatasetInfoMixin):
         )
 
     def set_epoch(self, epoch: int):
+        if epoch != self.epoch:
+            # a state loaded with load_state_dict() only applies to its own epoch
+            self._starting_state_dict = None
         self._epoch += epoch - self._epoch  # update torch value in shared memory in-place
 
     def skip(self, n: int) -> "IterableDataset":
@@ -4166,6 +4281,11 @@ class IterableDataset(DatasetInfoMixin):
     def take(self, n: int) -> "IterableDataset":
         """
         Create a new [`IterableDataset`] with only the first `n` elements.
+
+        > [!WARNING]
+        > With a PyTorch `DataLoader` and `num_workers > 1`, the `n` elements are split evenly across the
+        > workers and each worker takes its share from its own shards. If the shards have very different
+        > lengths, a worker can run out of elements early and fewer than `n` elements are returned in total.
 
         Args:
             n (`int`):
@@ -4745,10 +4865,7 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._formatting and (self._ex_iterable.iter_arrow is not None or self._formatting.is_table):
-            # Batch in arrow when the underlying iterable is arrow-backed (or the output format is a table).
-            # This avoids converting arrow tables to Python examples only to transpose them back, and matches
-            # both `IterableDataset.iter(batch_size=...)` and map-style `Dataset.batch()`.
+        if self._ex_iterable.iter_arrow is not None or (self._formatting and self._formatting.is_table):
             return (
                 self.with_format("arrow")
                 .map(
@@ -4758,7 +4875,7 @@ class IterableDataset(DatasetInfoMixin):
                     drop_last_batch=drop_last_batch,
                     features=features,
                 )
-                .with_format(self._formatting.format_type)
+                .with_format(self._formatting.format_type if self._formatting else None)
             )
         return self.map(
             _batch_fn, batched=True, batch_size=batch_size, drop_last_batch=drop_last_batch, features=features
@@ -4882,6 +4999,53 @@ class IterableDataset(DatasetInfoMixin):
         else:
             table = pa.concat_tables(list(self.with_format("arrow").iter(batch_size=1000)))
             return Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """Export the iterable dataset as an Arrow C Stream PyCapsule.
+
+        Implements the Arrow PyCapsule interface so Arrow-aware libraries
+        (such as PyArrow, Polars, or DuckDB) can consume the dataset lazily
+        as a stream of record batches.
+
+        Args:
+            requested_schema (`PyCapsule`, *optional*):
+                An ArrowSchema PyCapsule representing the schema requested by
+                the consumer, or `None`.
+
+        Returns:
+            `PyCapsule`: An ArrowArrayStream PyCapsule.
+        """
+        if self.features is not None:
+            features = self.features
+            schema = features.arrow_schema
+            tables = self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        elif self._ex_iterable.is_typed:
+            resolved = self._resolve_features()
+            features = resolved.features
+            schema = features.arrow_schema
+            tables = resolved.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        else:
+            arrow_iter = iter(self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE))
+            first_table = None
+            for candidate in arrow_iter:
+                if candidate.num_columns > 0 or candidate.num_rows > 0:
+                    first_table = candidate
+                    break
+            if first_table is None:
+                return pa.RecordBatchReader.from_batches(pa.schema([]), ()).__arrow_c_stream__(requested_schema)
+            features = Features.from_arrow_schema(first_table.schema)
+            schema = features.arrow_schema
+            tables = itertools.chain([first_table], arrow_iter)
+
+        def _iter_batches() -> Iterator[pa.RecordBatch]:
+            for table in tables:
+                if table.num_rows == 0:
+                    continue
+                if not table.schema.equals(schema, check_metadata=False):
+                    table = cast_table_to_features(table, features)
+                yield from table.to_batches()
+
+        return pa.RecordBatchReader.from_batches(schema, _iter_batches()).__arrow_c_stream__(requested_schema)
 
     def to_csv(
         self,
@@ -5236,6 +5400,7 @@ class IterableDataset(DatasetInfoMixin):
         num_shards: Optional[int],
         embed_external_files: bool,
         num_proc: Optional[int],
+        num_threads: Optional[int] = None,
     ) -> tuple[list[CommitOperationAdd], list[str], Features, SplitInfo, int]:
         """Pushes the dataset shards as Parquet files to the hub.
 
@@ -5301,6 +5466,15 @@ class IterableDataset(DatasetInfoMixin):
             )
             num_proc = self.num_shards if self.num_shards > 1 else None
             num_jobs = self.num_shards
+        num_threads = config.PUSH_TO_HUB_NUM_THREADS if num_threads is None else num_threads
+        if num_proc is None or num_proc < 1:
+            # One job per output shard, or per input shard if there are more output shards. Each job handles
+            # whole input shards, and the shards are the same as without threads.
+            num_threads = min(num_threads, num_shards, self.num_shards)
+            if num_threads > 1:
+                num_jobs = min(num_shards, self.num_shards)
+        else:
+            num_threads = 0
 
         kwargs_iterable = [
             {
@@ -5320,15 +5494,18 @@ class IterableDataset(DatasetInfoMixin):
         ]
         desc = "Uploading the dataset shards"
         desc += f" (num_proc={num_proc})" if num_proc is not None and num_proc >= 1 else ""
+        desc += f" (num_threads={num_threads})" if num_threads > 1 else ""
         pbar = hf_tqdm(
             unit=" shards",
             total=num_shards,
             desc=desc,
         )
         with (
-            contextlib.nullcontext()
-            if num_proc is None or num_proc < 1
-            else mp.get_context("spawn").Pool(num_proc) as pool
+            mp.get_context("spawn").Pool(num_proc)
+            if num_proc is not None and num_proc >= 1
+            else concurrent.futures.ThreadPoolExecutor(num_threads)
+            if num_threads > 1
+            else contextlib.nullcontext() as pool
         ):
             update_stream = (
                 IterableDataset._push_parquet_shards_to_hub_single(**kwargs_iterable[0])
@@ -5349,7 +5526,8 @@ class IterableDataset(DatasetInfoMixin):
                     dataset_nbytes += job_dataset_nbytes
                     num_examples += job_num_examples
                     features = job_features
-            if pool is not None:
+            if num_proc is not None and num_proc >= 1:
+                # the threads of a ThreadPoolExecutor are joined when exiting the context manager
                 pool.close()
                 pool.join()
 
@@ -5374,6 +5552,7 @@ class IterableDataset(DatasetInfoMixin):
         num_shards: Optional[int] = None,
         embed_external_files: bool = True,
         num_proc: Optional[int] = None,
+        num_threads: Optional[int] = None,
     ) -> CommitInfo:
         """Pushes the dataset to the hub as a Parquet dataset.
         The dataset is pushed using HTTP requests and does not need to have neither git or git-lfs installed.
@@ -5432,6 +5611,14 @@ class IterableDataset(DatasetInfoMixin):
                 This is helpful if the dataset is made of many samples and transformations.
                 I uses "spawn" context to work with hf_xet, the rust client for fast uploads to HF.
                 Multiprocessing is disabled by default.
+
+            num_threads (`int`, *optional*, defaults to `None`):
+                Number of threads converting the shards to Parquet and uploading them, when `num_proc` isn't set.
+                Each thread handles one shard at a time, so at most `num_threads` shards are on disk at once.
+                Defaults to 5, like the uploads of `huggingface_hub`. Set it to 0 or 1 to convert and upload
+                the shards one after the other.
+
+                <Added version="5.3.0"/>
 
         Return:
             huggingface_hub.CommitInfo
@@ -5517,6 +5704,7 @@ class IterableDataset(DatasetInfoMixin):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
         else:
             try:
@@ -5549,6 +5737,7 @@ class IterableDataset(DatasetInfoMixin):
                 num_shards=num_shards,
                 embed_external_files=embed_external_files,
                 num_proc=num_proc,
+                num_threads=num_threads,
             )
 
 
