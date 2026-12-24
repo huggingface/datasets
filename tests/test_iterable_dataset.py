@@ -2744,6 +2744,26 @@ def make_numbered_shards_dataset(source_type, num_shards):
     return IterableDataset.from_generator(generate_numbered_shards, gen_kwargs={"shards": list(range(num_shards))})
 
 
+@pytest.mark.parametrize("format_type", [None, "arrow"])
+def test_iterable_dataset_shuffle_parquet_only_waits_for_unfinished_reads(tmp_path, format_type):
+    for i in range(2):
+        pq.write_table(pa.table({"id": [2 * i, 2 * i + 1]}), tmp_path / f"{i}.parquet")
+    ds = load_dataset("parquet", data_files=str(tmp_path / "*.parquet"), split="train", streaming=True)
+    ds = ds.shuffle(seed=42, buffer_size=2).with_format(format_type)
+
+    with patch("datasets.iterable_dataset.time") as mock_time:
+        sleep = mock_time.sleep
+        assert len(list(ds)) == 4
+        sleep.assert_not_called()
+
+        iterator = iter(ds)
+        next(iterator)
+        iterator.close()
+        del iterator
+        gc.collect()
+        sleep.assert_called_once_with(config.SLEEP_TIME_ON_THREADS_SHUTDOWN)
+
+
 @pytest.mark.parametrize("source_type", ["arrow", "python"])
 @pytest.mark.parametrize("max_buffer_input_shards", [None, 1, 4, 10])
 def test_iterable_dataset_shuffle_preserves_source_shards(source_type, max_buffer_input_shards):

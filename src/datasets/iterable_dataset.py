@@ -917,7 +917,12 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
             while iterators:
                 iterator = iterators.pop()
                 del iterator
-            if any(ex_iterable.sleep_on_threads_shutdown for ex_iterable in self.ex_iterables):
+            # An exhausted source has no read in flight, so there is no thread to wait for
+            if any(
+                ex_iterable.sleep_on_threads_shutdown
+                for ex_iterable, next_sample in zip(self.ex_iterables, nexts)
+                if next_sample is not False
+            ):
                 time.sleep(config.SLEEP_TIME_ON_THREADS_SHUTDOWN)
 
     def __iter__(self):
@@ -993,7 +998,12 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
                 iterator = iterators.pop()
                 del iterator
             executor.shutdown(wait=True)
-            if any(ex_iterable.sleep_on_threads_shutdown for ex_iterable in self.ex_iterables):
+            # An exhausted source has no read in flight, so there is no thread to wait for
+            if any(
+                ex_iterable.sleep_on_threads_shutdown
+                for ex_iterable, next_sample in zip(self.ex_iterables, nexts)
+                if next_sample is not False
+            ):
                 time.sleep(config.SLEEP_TIME_ON_THREADS_SHUTDOWN)
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "CyclingMultiSourcesExamplesIterable":
