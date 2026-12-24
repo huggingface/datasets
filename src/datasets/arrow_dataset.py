@@ -668,13 +668,14 @@ def _dummy_value_for_arrow_type(arrow_type: pa.DataType):
         return 0.0
     if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type) or pa.types.is_string_view(arrow_type):
         return ""
-    if (
-        pa.types.is_binary(arrow_type)
-        or pa.types.is_large_binary(arrow_type)
-        or pa.types.is_fixed_size_binary(arrow_type)
-        or pa.types.is_binary_view(arrow_type)
-    ):
+    if pa.types.is_fixed_size_binary(arrow_type):
+        return b"\x00" * arrow_type.byte_width
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type) or pa.types.is_binary_view(arrow_type):
         return b""
+    if pa.types.is_timestamp(arrow_type) or pa.types.is_date(arrow_type) or pa.types.is_time(arrow_type):
+        return 0
+    if pa.types.is_duration(arrow_type):
+        return 0
     if (
         pa.types.is_list(arrow_type)
         or pa.types.is_large_list(arrow_type)
@@ -3363,6 +3364,20 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         on_mixed_types: Optional[Literal["use_json"]] = "use_json",
     ) -> "Dataset":
         """Infer the mapped schema of an empty dataset by mapping a one-row stand-in."""
+        if features is not None:
+            features = _fix_for_backward_compatible_features(features)
+            info = self.info.copy()
+            info.features = features
+            empty_table = InMemoryTable.from_pydict({name: [] for name in features}, schema=features.arrow_schema)
+            mapped = Dataset(empty_table, info=info, split=self.split, fingerprint=new_fingerprint)
+            if remove_columns:
+                if isinstance(remove_columns, str):
+                    remove_columns = [remove_columns]
+                remove_columns = [column for column in remove_columns if column in mapped.column_names]
+                if remove_columns:
+                    mapped = mapped.remove_columns(remove_columns)
+            return mapped
+
         map_kwargs = {
             "function": function,
             "with_indices": with_indices,
@@ -3384,26 +3399,15 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             "on_mixed_types": on_mixed_types,
         }
 
-        prototypes = []
         try:
-            prototypes.append(self._dummy_dataset_for_map_schema())
-        except Exception:
-            pass
-        if self.data.num_rows > 0:
-            prototypes.append(Dataset(self.data.slice(0, 1), info=self.info.copy(), split=self.split))
+            prototype = self._dummy_dataset_for_map_schema()
+        except Exception as error:
+            raise ValueError(
+                "Unable to build a placeholder row to infer the output schema of `map` on an empty dataset. "
+                "Pass `features=` with the mapped schema."
+            ) from error
 
-        last_error = None
-        mapped_prototype = None
-        for prototype in prototypes:
-            try:
-                mapped_prototype = prototype.map(**map_kwargs)
-                break
-            except Exception as error:
-                last_error = error
-        if mapped_prototype is None:
-            if last_error is not None:
-                raise last_error
-            raise ValueError("Unable to infer the output schema of `map` on an empty dataset.")
+        mapped_prototype = prototype.map(**map_kwargs)
 
         return Dataset(
             mapped_prototype.data.slice(0, 0),
@@ -3466,6 +3470,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 If the function is asynchronous, then `map` will run your function in parallel.
                 Moreover if your function returns nothing (`None`), then `map` will run your function and return the dataset unchanged.
                 If no function is provided, default to identity function: `lambda x: x`.
+                If the dataset is empty, `map` still infers the output schema: from `features=` when it is
+                provided, otherwise by applying `function` to one placeholder row. The returned dataset stays empty.
             with_indices (`bool`, defaults to `False`):
                 Provide example indices to `function`. Note that in this case the
                 signature of `function` should be `def function(example, idx[, rank]): ...`.
@@ -3572,26 +3578,23 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         # `filter` reduced to zero rows would not match the schema of a non-empty split.
         if len(self) == 0:
             if function is not None or features is not None:
-                try:
-                    return self._map_empty_dataset(
-                        function=function,
-                        with_indices=with_indices,
-                        with_rank=with_rank,
-                        input_columns=input_columns,
-                        batched=batched,
-                        batch_size=batch_size,
-                        remove_columns=remove_columns,
-                        writer_batch_size=writer_batch_size,
-                        features=features,
-                        disable_nullable=disable_nullable,
-                        fn_kwargs=fn_kwargs,
-                        new_fingerprint=new_fingerprint,
-                        desc=desc,
-                        try_original_type=try_original_type,
-                        on_mixed_types=on_mixed_types,
-                    )
-                except Exception:
-                    pass
+                return self._map_empty_dataset(
+                    function=function,
+                    with_indices=with_indices,
+                    with_rank=with_rank,
+                    input_columns=input_columns,
+                    batched=batched,
+                    batch_size=batch_size,
+                    remove_columns=remove_columns,
+                    writer_batch_size=writer_batch_size,
+                    features=features,
+                    disable_nullable=disable_nullable,
+                    fn_kwargs=fn_kwargs,
+                    new_fingerprint=new_fingerprint,
+                    desc=desc,
+                    try_original_type=try_original_type,
+                    on_mixed_types=on_mixed_types,
+                )
             if self._indices is not None:  # empty indices mapping
                 self = Dataset(
                     self.data.slice(0, 0),

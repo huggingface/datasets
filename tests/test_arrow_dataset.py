@@ -1988,6 +1988,12 @@ class BaseDatasetTest(TestCase):
                 self.assertEqual(mapped_dict["train"].column_names, mapped_dict["test"].column_names)
                 self.assertIn("name", mapped_dict["test"].column_names)
 
+                def fail_on_placeholder(example):
+                    raise RuntimeError("placeholder map failed")
+
+                with self.assertRaises(RuntimeError):
+                    empty_dset.map(fail_on_placeholder)
+
     def test_map_stateful_callable(self, in_memory):
         # be sure that the state of the map callable is unaffected
         # before processing the dataset examples
