@@ -2662,7 +2662,8 @@ def test_iterable_dataset_shuffle_parquet_only_waits_for_unfinished_reads(tmp_pa
     ds = load_dataset("parquet", data_files=str(tmp_path / "*.parquet"), split="train", streaming=True)
     ds = ds.shuffle(seed=42, buffer_size=2).with_format(format_type)
 
-    with patch("datasets.iterable_dataset.time.sleep") as sleep:
+    with patch("datasets.iterable_dataset.time") as mock_time:
+        sleep = mock_time.sleep
         assert len(list(ds)) == 4
         sleep.assert_not_called()
 
