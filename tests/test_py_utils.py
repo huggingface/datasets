@@ -16,6 +16,7 @@ from datasets.utils.py_utils import (
     asdict,
     iflatmap_unordered,
     map_nested,
+    size_str, 
     string_to_dict,
     temp_seed,
     temporary_assignment,
@@ -314,3 +315,18 @@ def test_iflatmap_unordered_in_threads_cancels_the_jobs_that_did_not_start_after
             list(iflatmap_unordered(pool, _generator_failing_at, kwargs_iterable=kwargs_iterable))
     # the error is raised without running all the jobs: the ones that didn't start are cancelled
     assert len(started) < len(kwargs_iterable)
+
+
+def test_size_str_zero_and_none():
+    assert size_str(0) == "0 bytes"
+    assert size_str(None) == "Unknown size"
+
+
+def test_temporary_assignment_new_attribute():
+    class Foo:
+        pass
+
+    foo = Foo()
+    with temporary_assignment(foo, "new_attr", "BAR"):
+        assert foo.new_attr == "BAR"
+    assert not hasattr(foo, "new_attr")
