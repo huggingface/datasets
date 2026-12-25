@@ -2732,6 +2732,80 @@ class BaseDatasetTest(TestCase):
                     for col_name in dset.column_names:
                         self.assertEqual(len(dset_to_polars[col_name]), dset.num_rows)
 
+    def test_arrow_c_stream(self, in_memory):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
+                # Full dataset via Arrow PyCapsule interface
+                table = pa.table(dset)
+                self.assertEqual(table.num_rows, len(dset))
+                self.assertListEqual(table.column_names, dset.column_names)
+                self.assertEqual(table.to_pydict(), dset.to_dict())
+
+                # Indexed dataset (select / reorder / multi-batch streaming)
+                with patch.object(datasets.config, "DEFAULT_MAX_BATCH_SIZE", 2):
+                    with dset.select([3, 0, 1, 3, 2]) as selected:
+                        selected_table = pa.table(selected)
+                        self.assertEqual(selected_table.to_pydict(), selected.to_dict())
+
+                # Empty selected dataset preserves schema
+                with dset.select([]) as empty_selected:
+                    empty_table = pa.table(empty_selected)
+                    self.assertEqual(empty_table.num_rows, 0)
+                    self.assertEqual(empty_table.schema, empty_selected._data.schema)
+
+                # Formatting on the dataset does not affect export or get mutated
+                formatted = dset.with_format("numpy", columns=[dset.column_names[0]])
+                self.assertEqual(pa.table(formatted).to_pydict(), dset.to_dict())
+                self.assertEqual(formatted.format["type"], "numpy")
+
+        # Empty 0-column and 0-row typed datasets
+        empty_dset = Dataset.from_dict({})
+        empty_table = pa.table(empty_dset)
+        self.assertEqual(empty_table.num_rows, 0)
+        self.assertEqual(empty_table.num_columns, 0)
+
+        empty_typed_dset = Dataset.from_dict({"a": []})
+        empty_typed_table = pa.table(empty_typed_dset)
+        self.assertEqual(empty_typed_table.num_rows, 0)
+        self.assertListEqual(empty_typed_table.column_names, ["a"])
+
+        # Repeated consumption works cleanly
+        self.assertEqual(pa.table(empty_typed_dset).schema, empty_typed_table.schema)
+
+        # Concatenated dataset, ClassLabel, Array2D, and requested_schema casting
+        ds1 = Dataset.from_dict(
+            {"text": ["a", "b"], "label": [0, 1]},
+            features=Features({"text": Value("string"), "label": ClassLabel(names=["neg", "pos"])}),
+        )
+        ds2 = Dataset.from_dict(
+            {"text": ["c"], "label": [0]},
+            features=Features({"text": Value("string"), "label": ClassLabel(names=["neg", "pos"])}),
+        )
+        concat_ds = concatenate_datasets([ds1, ds2])
+        self.assertEqual(pa.table(concat_ds).to_pydict(), {"text": ["a", "b", "c"], "label": [0, 1, 0]})
+
+        requested = pa.schema([("text", pa.string()), ("label", pa.int32())])
+        casted = pa.RecordBatchReader.from_stream(ds1, schema=requested).read_all()
+        self.assertEqual(casted.schema.field("label").type, pa.int32())
+        self.assertEqual(casted.to_pydict(), {"text": ["a", "b"], "label": [0, 1]})
+
+        arr_ds = Dataset.from_dict(
+            {"x": [[[1.0, 2.0], [3.0, 4.0]]]},
+            features=Features({"x": Array2D(shape=(2, 2), dtype="float32")}),
+        )
+        arr_table = pa.table(arr_ds)
+        self.assertEqual(arr_table.num_rows, 1)
+        self.assertEqual(arr_table.schema, arr_ds._data.schema)
+
+    @require_polars
+    def test_arrow_c_stream_polars(self, in_memory):
+        import polars as pl
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
+                df = pl.DataFrame(dset)
+                self.assertEqual(df.to_dict(as_series=False), dset.to_dict())
+
     def test_to_parquet(self, in_memory):
         with tempfile.TemporaryDirectory() as tmp_dir:
             # File path argument
@@ -5017,6 +5091,43 @@ def test_dataset_with_torch_dataloader(dataset, batch_size):
     # calling dataset[list_of_indices] is much more efficient than [dataset[idx] for idx in list of indices]
     if config.TORCH_VERSION >= version.parse("1.13.0"):
         assert getitem_call_count == len(dataset) // batch_size + int(len(dataset) % batch_size > 0)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "replacement, feature",
+    [("rendered 42", Value("string")), ({"text": "rendered 42"}, {"text": Value("string")})],
+    ids=["string", "struct"],
+)
+def test_map_replaces_list_of_json(batched, replacement, feature):
+    dataset = Dataset.from_dict(
+        {"messages": [[{"role": "user"}], [{"role": "assistant", "thinking": "next"}]]},
+        features=Features({"messages": List(Json())}),
+    )
+
+    def render(examples):
+        return {"messages": [replacement] * len(examples["messages"]) if batched else replacement}
+
+    mapped = dataset.map(render, batched=batched)
+    assert mapped.features == Features({"messages": feature})
+    assert mapped.to_dict() == {"messages": [replacement, replacement]}
+
+
+def test_map_list_json_to_binary_survives_disk_roundtrip(tmp_path):
+    dataset = Dataset.from_dict(
+        {"messages": [[{"role": "user"}], [{"role": "assistant", "thinking": "next"}]]},
+        features=Features({"messages": List(Json())}),
+    )
+    payloads = [b"\x00\xff\nA", b"\x80\x00B"]
+    mapped = dataset.map(lambda _: {"messages": payloads}, batched=True)
+    assert mapped.features == Features({"messages": Value("binary")})
+    assert mapped.to_dict() == {"messages": payloads}
+
+    path = tmp_path / "mapped"
+    mapped.save_to_disk(path)
+    restored = load_from_disk(path)
+    assert restored.features == mapped.features
+    assert restored.to_dict() == mapped.to_dict()
 
 
 @pytest.mark.parametrize("return_lazy_dict", [True, False, "mix"])

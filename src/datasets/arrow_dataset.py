@@ -5750,6 +5750,38 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         else:
             raise ValueError("Polars needs to be installed to be able to return Polars dataframes.")
 
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """Export the dataset as an Arrow C Stream PyCapsule.
+
+        Implements the Arrow PyCapsule interface so Arrow-aware libraries
+        (such as PyArrow, Polars, or DuckDB) can consume the dataset directly
+        as a stream of record batches.
+
+        Args:
+            requested_schema (`PyCapsule`, *optional*):
+                An ArrowSchema PyCapsule representing the schema requested by
+                the consumer, or `None`.
+
+        Returns:
+            `PyCapsule`: An ArrowArrayStream PyCapsule.
+        """
+        if self._indices is None:
+            return self._data.to_reader().__arrow_c_stream__(requested_schema)
+
+        schema = self._data.schema
+        batch_size = config.DEFAULT_MAX_BATCH_SIZE
+
+        def _iter_batches() -> Iterator[pa.RecordBatch]:
+            for offset in range(0, len(self), batch_size):
+                table = query_table(
+                    table=self._data,
+                    key=slice(offset, offset + batch_size),
+                    indices=self._indices,
+                )
+                yield from table.to_batches()
+
+        return pa.RecordBatchReader.from_batches(schema, _iter_batches()).__arrow_c_stream__(requested_schema)
+
     def to_parquet(
         self,
         path_or_buf: Union[PathLike, BinaryIO],

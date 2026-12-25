@@ -2451,6 +2451,95 @@ def test_iterable_dataset_to_polars_forwards_kwargs():
     assert all(batch.schema["col"] == pl.Int16 for batch in batches)
 
 
+def test_iterable_dataset_arrow_c_stream():
+    # Typed IterableDataset is lazy until the consumer pulls batches
+    typed_calls = 0
+
+    def typed_gen():
+        nonlocal typed_calls
+        typed_calls += 1
+        for i in range(5):
+            yield {"text": f"s{i}", "label": i}
+
+    typed_ds = IterableDataset.from_generator(
+        typed_gen,
+        features=Features({"text": Value("string"), "label": Value("int32")}),
+    )
+    reader = pa.RecordBatchReader.from_stream(typed_ds)
+    assert typed_calls == 0
+    table = reader.read_all()
+    assert typed_calls == 1
+    assert table.schema.field("label").type == pa.int32()
+    assert table.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+    # Untyped IterableDataset infers features in a single pass without restarting the generator
+    untyped_calls = 0
+
+    def untyped_gen():
+        nonlocal untyped_calls
+        untyped_calls += 1
+        for i in range(5):
+            yield {"a": i, "b": f"v{i}"}
+
+    untyped_ds = IterableDataset.from_generator(untyped_gen)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        untyped_table = pa.table(untyped_ds)
+    assert untyped_calls == 1
+    assert untyped_table.to_pydict() == {"a": [0, 1, 2, 3, 4], "b": ["v0", "v1", "v2", "v3", "v4"]}
+
+    # Empty untyped and typed IterableDatasets
+    empty_untyped = pa.table(IterableDataset.from_generator(lambda: iter([])))
+    assert empty_untyped.num_rows == 0
+    assert empty_untyped.num_columns == 0
+
+    empty_typed = pa.table(IterableDataset.from_generator(lambda: iter([]), features=Features({"x": Value("int64")})))
+    assert empty_typed.num_rows == 0
+    assert empty_typed.schema.names == ["x"]
+
+    # Filter dropping initial batches, map, take, and non-arrow formatting preservation
+    filtered = untyped_ds.filter(lambda x: x["a"] >= 3)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        assert pa.table(filtered).to_pydict() == {"a": [3, 4], "b": ["v3", "v4"]}
+
+    formatted = Dataset.from_dict({"x": [1, 2, 3]}).to_iterable_dataset().with_format("numpy")
+    assert pa.table(formatted).to_pydict() == {"x": [1, 2, 3]}
+    assert formatted._formatting.format_type == "numpy"
+
+    # requested_schema casting via Arrow PyCapsule interface
+    requested = pa.schema([("text", pa.string()), ("label", pa.int64())])
+    casted = pa.RecordBatchReader.from_stream(typed_ds, schema=requested).read_all()
+    assert casted.schema.field("label").type == pa.int64()
+    assert casted.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+
+def test_iterable_dataset_arrow_c_stream_casts_schema_mismatch():
+    features = Features({"col": Value("int32")})
+    dataset = IterableDataset(
+        ExamplesIterable(lambda: iter([("0", {"col": 0}), ("1", {"col": 1})]), {}),
+        info=DatasetInfo(features=features),
+    )
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 1):
+        table = pa.table(dataset)
+    assert table.schema.field("col").type == pa.int32()
+    assert table.to_pydict() == {"col": [0, 1]}
+
+    # Typed ex_iterable with info.features=None resolves features without eager reads
+    typed_ex_ds = IterableDataset(dataset.map(lambda x: x, features=features)._ex_iterable)
+    assert typed_ex_ds.features is None
+    assert typed_ex_ds._ex_iterable.is_typed
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+
+
+@require_polars
+def test_iterable_dataset_arrow_c_stream_polars():
+    import polars as pl
+
+    dataset = Dataset.from_dict({"col": [0, 1, 2]}).to_iterable_dataset()
+    df = pl.DataFrame(dataset)
+    assert df["col"].to_list() == [0, 1, 2]
+
+
 @require_numpy1_on_windows
 def test_iterable_dataset_from_file(dataset: IterableDataset, arrow_file: str):
     with assert_arrow_memory_doesnt_increase():
@@ -4249,8 +4338,12 @@ def test_iterable_dataset_batch_by_column(num_shards: int):
 
 
 @pytest.mark.parametrize("format_type", ["pyarrow", "pandas"])
-def test_iterable_dataset_batch_with_table_format(format_type):
-    ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_iterable_dataset_batch_with_table_format(format_type, arrow_backed):
+    if arrow_backed:
+        ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+    else:
+        ds = IterableDataset.from_generator(lambda: ({"a": i} for i in range(1, 5)))
 
     left = list(ds.with_format(format_type).batch(2))
     right = list(ds.batch(2).with_format(format_type))
