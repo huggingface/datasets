@@ -2057,6 +2057,26 @@ class FilteredExamplesIterable(MappedExamplesIterable):
         return self.ex_iterable.num_shards
 
 
+def _wrap_interleaved_shards(ex_iterable: _BaseExamplesIterable, max_input_shards: int) -> _BaseExamplesIterable:
+    if isinstance(ex_iterable, CyclingMultiSourcesExamplesIterable):
+        # Interleave shards within each source rather than sharding the multi-source
+        # cycler itself, which would split one stopping_strategy and RNG across shards.
+        # Applies when the cycler is the outermost iterable passed to shuffle().
+        wrapped = [_wrap_interleaved_shards(sub, max_input_shards) for sub in ex_iterable.ex_iterables]
+        if isinstance(ex_iterable, RandomlyCyclingMultiSourcesExamplesIterable):
+            return RandomlyCyclingMultiSourcesExamplesIterable(
+                wrapped,
+                generator=ex_iterable.generator,
+                probabilities=ex_iterable.probabilities,
+                stopping_strategy=ex_iterable.stopping_strategy,
+            )
+        return CyclingMultiSourcesExamplesIterable(
+            wrapped,
+            stopping_strategy=ex_iterable.stopping_strategy,
+        )
+    return InterleavedShardsExamplesIterable(ex_iterable, max_input_shards)
+
+
 class InterleavedShardsExamplesIterable(_BaseExamplesIterable):
     """Interleave input shards after assigning the source shards to nodes and workers."""
 
@@ -4174,7 +4194,7 @@ class IterableDataset(DatasetInfoMixin):
             batch_size = max(1, buffer_size // max(1, max_buffer_input_shards))
             ex_iterable = RebatchedArrowExamplesIterable(ex_iterable, batch_size=batch_size)
         if max_buffer_input_shards > 1:
-            ex_iterable = InterleavedShardsExamplesIterable(ex_iterable, max_buffer_input_shards)
+            ex_iterable = _wrap_interleaved_shards(ex_iterable, max_buffer_input_shards)
         if buffer_size > 1:
             ex_iterable = BufferShuffledExamplesIterable(ex_iterable, buffer_size=buffer_size, generator=generator)
         return IterableDataset(
