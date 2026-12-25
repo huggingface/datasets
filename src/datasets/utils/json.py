@@ -77,11 +77,16 @@ def find_mixed_struct_types_field_paths(examples: list, allow_root=False) -> lis
             if (allow_root or path) and (any(set(x) != set(content[0]) for x in content) or not content[0]):
                 mixed_struct_types_field_paths.append(path)
             else:
-                for subfield in {field for x in content for field in x}:
-                    examples = [x[subfield] for x in content if subfield in x and x[subfield] is not None]
-                    if not examples:
-                        continue
-                    paths_and_content_to_check.append((path + [subfield], examples))
+                # Sparse records may each contain only a few of the possible keys.
+                subfields = {field for record in content for field in record}
+                values_by_field = {field: [] for field in subfields}
+                for record in content:
+                    for field, value in record.items():
+                        if value is not None:
+                            values_by_field[field].append(value)
+                for subfield, values in values_by_field.items():
+                    if values:
+                        paths_and_content_to_check.append((path + [subfield], values))
         elif all(isinstance(x, list) for x in content):
             examples = [x for sublist in content for x in sublist if x is not None]
             if not examples:
