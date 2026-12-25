@@ -2061,6 +2061,7 @@ def _wrap_interleaved_shards(ex_iterable: _BaseExamplesIterable, max_input_shard
     if isinstance(ex_iterable, CyclingMultiSourcesExamplesIterable):
         # Interleave shards within each source rather than sharding the multi-source
         # cycler itself, which would split one stopping_strategy and RNG across shards.
+        # Applies when the cycler is the outermost iterable passed to shuffle().
         wrapped = [_wrap_interleaved_shards(sub, max_input_shards) for sub in ex_iterable.ex_iterables]
         if isinstance(ex_iterable, RandomlyCyclingMultiSourcesExamplesIterable):
             return RandomlyCyclingMultiSourcesExamplesIterable(

@@ -4848,19 +4848,25 @@ def test_interleave_datasets_shuffle_multi_shard_stopping_strategy():
 
         return IterableDataset.from_generator(gen, gen_kwargs={"shards": list(enumerate(sizes))}), sum(sizes)
 
-    a, na = make_source("A", [90, 120, 80, 110])
-    b, nb = make_source("B", [100, 75, 130, 95])
-    ds = interleave_datasets([a, b], probabilities=[0.5, 0.5], seed=0, stopping_strategy="first_exhausted").shuffle(
-        seed=0, buffer_size=64
-    )
-    rows = list(ds)
-    a_count = sum(1 for r in rows if r["src"] == "A")
-    b_count = sum(1 for r in rows if r["src"] == "B")
-    assert a_count == na or b_count == nb
+    for probabilities in [None, [0.5, 0.5]]:
+        a, na = make_source("A", [90, 120, 80, 110])
+        b, nb = make_source("B", [100, 75, 130, 95])
+        ds = interleave_datasets([a, b], probabilities=probabilities, seed=0, stopping_strategy="first_exhausted").shuffle(
+            seed=0, buffer_size=64
+        )
+        rows = list(ds)
+        a_count = sum(1 for r in rows if r["src"] == "A")
+        b_count = sum(1 for r in rows if r["src"] == "B")
+        assert a_count == na or b_count == nb
 
-    ds_unbuffered = interleave_datasets([make_source("A", [50, 50, 50, 50])[0], make_source("B", [50, 50, 50, 50])[0]], probabilities=[0.5, 0.5], seed=0).shuffle(
-        seed=0, buffer_size=1
-    )
-    order = "".join(r["src"] for r in ds_unbuffered.take(80))
+    a_unbuf, na_unbuf = make_source("A", [50, 50, 50, 50])
+    b_unbuf, nb_unbuf = make_source("B", [50, 50, 50, 50])
+    ds_unbuffered = interleave_datasets(
+        [a_unbuf, b_unbuf], probabilities=[0.5, 0.5], seed=0, stopping_strategy="all_exhausted"
+    ).shuffle(seed=0, buffer_size=1)
+    unbuf_rows = list(ds_unbuffered)
+    assert len(unbuf_rows) >= na_unbuf + nb_unbuf
+    assert len({(r["src"], r["row"]) for r in unbuf_rows}) == na_unbuf + nb_unbuf
+    order = "".join(r["src"] for r in unbuf_rows[:80])
     blocks = [order[i : i + 4] for i in range(0, 80, 4)]
     assert sum(len(set(block)) == 1 for block in blocks) < len(blocks) // 2
