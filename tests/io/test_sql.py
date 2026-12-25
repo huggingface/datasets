@@ -103,6 +103,56 @@ def test_dataset_to_sql_invalidproc(sqlite_path, tmp_path, set_sqlalchemy_silenc
 
 
 @require_sqlalchemy
+@pytest.mark.parametrize("num_proc", [None, 2])
+def test_dataset_to_sql_empty_replace_clears_existing_rows(num_proc, set_sqlalchemy_silence_uber_warning):
+    # An empty selection used to skip the offset loop, so if_exists="replace" never
+    # reached pandas and the previous rows stayed. DataFrame.to_sql replaces the table.
+    dataset = Dataset.from_dict({"event_id": [7]})
+    empty = dataset.select([])
+    with contextlib.closing(sqlite3.connect(":memory:")) as db, db:
+        dataset.to_sql("events", db)
+        assert db.execute("SELECT * FROM events").fetchall() == [(7,)]
+        assert empty.to_sql("events", db, if_exists="replace", num_proc=num_proc) == 0
+        assert db.execute("SELECT * FROM events").fetchall() == []
+        assert [row[1] for row in db.execute("PRAGMA table_info(events)")] == ["event_id"]
+
+    # A different existing schema distinguishes replace from deleting rows in place.
+    with contextlib.closing(sqlite3.connect(":memory:")) as db, db:
+        db.execute("CREATE TABLE events (old_id INTEGER)")
+        db.execute("INSERT INTO events VALUES (7)")
+        assert empty.to_sql("events", db, if_exists="replace", num_proc=num_proc) == 0
+        assert db.execute("SELECT * FROM events").fetchall() == []
+        assert [row[1] for row in db.execute("PRAGMA table_info(events)")] == ["event_id"]
+
+
+@require_sqlalchemy
+def test_dataset_to_sql_empty_replace_creates_missing_table(set_sqlalchemy_silence_uber_warning):
+    # Same writer path with no indices mapping: replace still creates the empty table.
+    empty = Dataset.from_dict({"event_id": []}, features=Features({"event_id": Value("int64")}))
+    with contextlib.closing(sqlite3.connect(":memory:")) as db, db:
+        assert empty.to_sql("events", db, if_exists="replace") == 0
+        assert db.execute("SELECT * FROM events").fetchall() == []
+        assert [row[1] for row in db.execute("PRAGMA table_info(events)")] == ["event_id"]
+
+
+@require_sqlalchemy
+@pytest.mark.parametrize("to_sql_kwargs", [{}, {"if_exists": "fail"}, {"if_exists": "append"}])
+def test_dataset_to_sql_empty_without_replace_keeps_existing_rows(to_sql_kwargs, set_sqlalchemy_silence_uber_warning):
+    # Only replace writes an empty frame. fail and append stay no-ops: pandas would raise
+    # for "fail" when the table exists, and would create a missing table otherwise.
+    dataset = Dataset.from_dict({"event_id": [7]})
+    empty = dataset.select([])
+    with contextlib.closing(sqlite3.connect(":memory:")) as db, db:
+        dataset.to_sql("events", db)
+        assert empty.to_sql("events", db, **to_sql_kwargs) == 0
+        assert db.execute("SELECT * FROM events").fetchall() == [(7,)]
+
+    with contextlib.closing(sqlite3.connect(":memory:")) as db, db:
+        assert empty.to_sql("events", db, **to_sql_kwargs) == 0
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is None
+
+
+@require_sqlalchemy
 @pytest.mark.parametrize("dtype, big", [("int64", 9007199254740993), ("uint64", 9007199254740993)])
 def test_dataset_to_sql_preserves_nullable_int(dtype, big, tmp_path, set_sqlalchemy_silence_uber_warning):
     # A nullable integer column must land in an INTEGER SQL column with its exact value.
