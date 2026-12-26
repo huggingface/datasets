@@ -213,9 +213,12 @@ class DatasetInfo:
         fs, *_ = url_to_fs(dataset_info_dir, **(storage_options or {}))
         with fs.open(posixpath.join(dataset_info_dir, config.DATASET_INFO_FILENAME), "wb") as f:
             self._dump_info(f, pretty_print=pretty_print)
+        license_path = posixpath.join(dataset_info_dir, config.LICENSE_FILENAME)
         if self.license:
-            with fs.open(posixpath.join(dataset_info_dir, config.LICENSE_FILENAME), "wb") as f:
+            with fs.open(license_path, "wb") as f:
                 self._dump_license(f)
+        elif fs.exists(license_path):
+            fs.rm(license_path)
 
     def _dump_info(self, file, pretty_print=False):
         """Dump info in `file` file-like object open in bytes mode (to support remote files)"""
