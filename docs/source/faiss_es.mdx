@@ -129,5 +129,5 @@ For more advanced Elasticsearch usage, you can specify your own configuration wi
 ...     "mappings": {"properties": {"text": {"type": "text", "analyzer": "standard", "similarity": "BM25"}}},
 ... }  # default config
 >>> es_index_name = "hf_squad_context"  # name of the index in Elasticsearch
->>> squad.add_elasticsearch_index("context", es_client=es_client, es_config=es_config, es_index_name=es_index_name)
+>>> squad.add_elasticsearch_index("context", es_client=es_client, es_index_config=es_config, es_index_name=es_index_name)
 ```
