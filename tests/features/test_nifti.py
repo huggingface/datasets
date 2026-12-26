@@ -9,7 +9,7 @@ import pyarrow as pa
 import pytest
 
 from datasets import Dataset, Features, Nifti, load_dataset
-from src.datasets.features.nifti import encode_nibabel_image
+from datasets.features.nifti import encode_nibabel_image
 
 from ..utils import require_nibabel
 

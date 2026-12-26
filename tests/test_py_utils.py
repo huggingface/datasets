@@ -1,6 +1,7 @@
 import os
 import pickle
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import Pool
 from unittest import TestCase
@@ -288,3 +289,28 @@ def test_string_to_dict():
     file_name_parts = string_to_dict(file_name, cache_file_name_pattern)
     assert file_name_parts is not None
     assert file_name_parts == {"rank": f"{rank:05d}", "num_proc": f"{num_proc:05d}"}
+
+
+def test_iflatmap_unordered_in_threads():
+    with ThreadPoolExecutor(2) as pool:
+        out = list(iflatmap_unordered(pool, _split_text, kwargs_iterable=[{"text": "hello there"}] * 10))
+    assert sorted(out) == ["hello"] * 10 + ["there"] * 10
+
+
+def _generator_failing_at(index, failing_index, started):
+    started.append(index)
+    if index == failing_index:
+        raise ValueError(f"generator {index} failed")
+    for i in range(5):
+        time.sleep(0.2)
+        yield i
+
+
+def test_iflatmap_unordered_in_threads_cancels_the_jobs_that_did_not_start_after_an_error():
+    started = []
+    kwargs_iterable = [{"index": i, "failing_index": 1, "started": started} for i in range(10)]
+    with ThreadPoolExecutor(2) as pool:
+        with pytest.raises(ValueError, match="generator 1 failed"):
+            list(iflatmap_unordered(pool, _generator_failing_at, kwargs_iterable=kwargs_iterable))
+    # the error is raised without running all the jobs: the ones that didn't start are cancelled
+    assert len(started) < len(kwargs_iterable)

@@ -535,3 +535,28 @@ elif _is_supported_dill_version():
         pickler.save_reduce(dill._dill._create_code, args, obj=obj)
         dill._dill.logger.trace(pickler, "# Co")
         return
+
+
+# Python 3.15 removed code.co_lnotab. dill 0.4.1 still reads it in save_code, and
+# multiprocess pickles Dataset.map functions with dill's Pickler rather than the
+# datasets Pickler above. See https://github.com/huggingface/datasets/issues/9312.
+if sys.version_info >= (3, 15):
+
+    class _CodeObjectWithCoLnotab:
+        def __init__(self, code):
+            self._code = code
+
+        def __getattr__(self, name):
+            if name == "co_lnotab":
+                return b""
+            return getattr(self._code, name)
+
+    _orig_dill_save_code = dill._dill.save_code
+
+    def _save_code_without_co_lnotab(pickler, obj):
+        if not hasattr(obj, "co_lnotab"):
+            obj = _CodeObjectWithCoLnotab(obj)
+        return _orig_dill_save_code(pickler, obj)
+
+    dill._dill.save_code = _save_code_without_co_lnotab
+    dill.Pickler.dispatch[CodeType] = _save_code_without_co_lnotab

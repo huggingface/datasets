@@ -92,6 +92,26 @@ class TorchFormatter(TensorFormatter[Mapping, "torch.Tensor", Mapping]):
 
         return torch.tensor(value, **{**default_dtype, **self.torch_tensor_kwargs})
 
+    @classmethod
+    def _get_uniform_primitive_spec(cls, data_struct):
+        if not data_struct:
+            return None
+        first = data_struct[0]
+        first_type = type(first)
+        if first_type in (int, float, bool):
+            if all(type(x) is first_type for x in data_struct):
+                return ((len(data_struct),), first_type)
+            return None
+        if first_type in (list, tuple):
+            first_spec = cls._get_uniform_primitive_spec(first)
+            if first_spec is None:
+                return None
+            for item in data_struct[1:]:
+                if type(item) is not first_type or cls._get_uniform_primitive_spec(item) != first_spec:
+                    return None
+            return ((len(data_struct),) + first_spec[0], first_spec[1])
+        return None
+
     def _recursive_tensorize(self, data_struct):
         import torch
 
@@ -103,6 +123,8 @@ class TorchFormatter(TensorFormatter[Mapping, "torch.Tensor", Mapping]):
             if data_struct.dtype == object:  # torch tensors cannot be instantied from an array of objects
                 return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         elif isinstance(data_struct, (list, tuple)):
+            if self._get_uniform_primitive_spec(data_struct) is not None:
+                return self._tensorize(data_struct)
             return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         return self._tensorize(data_struct)
 

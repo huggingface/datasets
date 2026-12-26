@@ -27,6 +27,7 @@ from datasets.combine import concatenate_datasets, interleave_datasets
 from datasets.dataset_dict import IterableDatasetDict
 from datasets.distributed import split_dataset_by_node
 from datasets.features import (
+    Audio,
     ClassLabel,
     Features,
     Image,
@@ -1053,7 +1054,6 @@ def test_mapped_examples_iterable_input_columns(n, func, batched, batch_size, in
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1102,7 +1102,8 @@ def test_mapped_examples_iterable_arrow_format(n, func, batched, batch_size):
 )
 def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, func, batched, batch_size):
     base_ex_iterable = ArrowExamplesIterable(generate_tables_fn, {"n": n})
-    base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
+    if not batched or batch_size is not None:
+        base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
     ex_iterable = MappedExamplesIterable(
         base_ex_iterable,
         func,
@@ -1135,7 +1136,6 @@ def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, f
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1201,7 +1201,6 @@ def test_mapped_examples_iterable_drop_last_batch_and_arrow_format(n, func, batc
             True,
             10,
         ),  # add the index to the id
-        (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, None),  # same with bs=None
         (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, -1),  # same with bs<=0
     ],
 )
@@ -1254,7 +1253,6 @@ def test_mapped_examples_iterable_with_indices_and_arrow_format(n, func, batched
             8,
             ["extra_column", "id"],
         ),  # make a duplicate of each example
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None, ["extra_column"]),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1, ["extra_column"]),  # same with bs<=0
     ],
 )
@@ -1301,7 +1299,6 @@ def test_mapped_examples_iterable_remove_columns_arrow_format(n, func, batched, 
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, None),
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, {"y": 3}),
         (25, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, 10, {"y": 3}),
-        (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, None, {"y": 3}),  # same with bs=None
         (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, -1, {"y": 3}),  # same with bs<=0
     ],
 )
@@ -1343,7 +1340,6 @@ def test_mapped_examples_iterable_fn_kwargs_and_arrow_format(n, func, batched, b
     [
         (3, lambda id_: pa.table({"id+1": pc.add(id_, 1)}), False, None, ["id"]),  # just add 1 to the id
         (25, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, 10, ["id"]),  # same with bs=10
-        (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, None, ["id"]),  # same with bs=None
         (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, -1, ["id"]),  # same with bs<=0
     ],
 )
@@ -2453,6 +2449,95 @@ def test_iterable_dataset_to_polars_forwards_kwargs():
 
     batches = list(dataset.to_polars(batch_size=2, batched=True, schema_overrides={"col": pl.Int16}))
     assert all(batch.schema["col"] == pl.Int16 for batch in batches)
+
+
+def test_iterable_dataset_arrow_c_stream():
+    # Typed IterableDataset is lazy until the consumer pulls batches
+    typed_calls = 0
+
+    def typed_gen():
+        nonlocal typed_calls
+        typed_calls += 1
+        for i in range(5):
+            yield {"text": f"s{i}", "label": i}
+
+    typed_ds = IterableDataset.from_generator(
+        typed_gen,
+        features=Features({"text": Value("string"), "label": Value("int32")}),
+    )
+    reader = pa.RecordBatchReader.from_stream(typed_ds)
+    assert typed_calls == 0
+    table = reader.read_all()
+    assert typed_calls == 1
+    assert table.schema.field("label").type == pa.int32()
+    assert table.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+    # Untyped IterableDataset infers features in a single pass without restarting the generator
+    untyped_calls = 0
+
+    def untyped_gen():
+        nonlocal untyped_calls
+        untyped_calls += 1
+        for i in range(5):
+            yield {"a": i, "b": f"v{i}"}
+
+    untyped_ds = IterableDataset.from_generator(untyped_gen)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        untyped_table = pa.table(untyped_ds)
+    assert untyped_calls == 1
+    assert untyped_table.to_pydict() == {"a": [0, 1, 2, 3, 4], "b": ["v0", "v1", "v2", "v3", "v4"]}
+
+    # Empty untyped and typed IterableDatasets
+    empty_untyped = pa.table(IterableDataset.from_generator(lambda: iter([])))
+    assert empty_untyped.num_rows == 0
+    assert empty_untyped.num_columns == 0
+
+    empty_typed = pa.table(IterableDataset.from_generator(lambda: iter([]), features=Features({"x": Value("int64")})))
+    assert empty_typed.num_rows == 0
+    assert empty_typed.schema.names == ["x"]
+
+    # Filter dropping initial batches, map, take, and non-arrow formatting preservation
+    filtered = untyped_ds.filter(lambda x: x["a"] >= 3)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        assert pa.table(filtered).to_pydict() == {"a": [3, 4], "b": ["v3", "v4"]}
+
+    formatted = Dataset.from_dict({"x": [1, 2, 3]}).to_iterable_dataset().with_format("numpy")
+    assert pa.table(formatted).to_pydict() == {"x": [1, 2, 3]}
+    assert formatted._formatting.format_type == "numpy"
+
+    # requested_schema casting via Arrow PyCapsule interface
+    requested = pa.schema([("text", pa.string()), ("label", pa.int64())])
+    casted = pa.RecordBatchReader.from_stream(typed_ds, schema=requested).read_all()
+    assert casted.schema.field("label").type == pa.int64()
+    assert casted.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+
+def test_iterable_dataset_arrow_c_stream_casts_schema_mismatch():
+    features = Features({"col": Value("int32")})
+    dataset = IterableDataset(
+        ExamplesIterable(lambda: iter([("0", {"col": 0}), ("1", {"col": 1})]), {}),
+        info=DatasetInfo(features=features),
+    )
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 1):
+        table = pa.table(dataset)
+    assert table.schema.field("col").type == pa.int32()
+    assert table.to_pydict() == {"col": [0, 1]}
+
+    # Typed ex_iterable with info.features=None resolves features without eager reads
+    typed_ex_ds = IterableDataset(dataset.map(lambda x: x, features=features)._ex_iterable)
+    assert typed_ex_ds.features is None
+    assert typed_ex_ds._ex_iterable.is_typed
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+
+
+@require_polars
+def test_iterable_dataset_arrow_c_stream_polars():
+    import polars as pl
+
+    dataset = Dataset.from_dict({"col": [0, 1, 2]}).to_iterable_dataset()
+    df = pl.DataFrame(dataset)
+    assert df["col"].to_list() == [0, 1, 2]
 
 
 @require_numpy1_on_windows
@@ -4000,6 +4085,32 @@ def test_resume_dataloader_then_more_epochs(num_workers):
     assert list(dl) == all_examples
 
 
+@require_torchdata_stateful_dataloader
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_dataloader_shuffled(num_workers):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    dataset = IterableDataset(ex_iterable).shuffle(seed=42, buffer_size=10)
+
+    def make_dataloader():
+        return StatefulDataLoader(dataset, batch_size=None, num_workers=num_workers)
+
+    dl = make_dataloader()
+    it = iter(dl)
+    consumed = [next(it) for _ in range(20)]
+    state_dict = dl.state_dict()
+    del it
+
+    dl = make_dataloader()
+    dl.load_state_dict(state_dict)
+    remainder = list(dl)
+    # examples in the shuffle buffers are lost when resuming, but nothing is yielded twice
+    keys = [(x["filepath"], x["id"]) for x in consumed + remainder]
+    assert len(remainder) > 0
+    assert len(keys) == len(set(keys))
+
+
 @pytest.mark.parametrize("consume", [1, 500, 1500])
 @pytest.mark.parametrize("batched", [False, True])
 def test_iterable_dataset_filter_resume_state_dict(consume, batched):
@@ -4227,8 +4338,12 @@ def test_iterable_dataset_batch_by_column(num_shards: int):
 
 
 @pytest.mark.parametrize("format_type", ["pyarrow", "pandas"])
-def test_iterable_dataset_batch_with_table_format(format_type):
-    ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_iterable_dataset_batch_with_table_format(format_type, arrow_backed):
+    if arrow_backed:
+        ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+    else:
+        ds = IterableDataset.from_generator(lambda: ({"a": i} for i in range(1, 5)))
 
     left = list(ds.with_format(format_type).batch(2))
     right = list(ds.batch(2).with_format(format_type))
@@ -4637,6 +4752,91 @@ def test_iterable_dataset_push_to_hub_more_shards_with_unpicklable_source(offlin
 def _gen_lines_from_handle(fh):
     for line in fh:
         yield {"id": int(line)}
+
+
+def _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads, embed_external_files=False):
+    return dataset._push_parquet_shards_to_hub(
+        resolved_output_path=HfFileSystemResolvedRepositoryPath(
+            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
+        ),
+        data_dir="data",
+        split="train",
+        token=None,
+        create_pr=False,
+        max_shard_size=None,
+        num_shards=num_shards,
+        embed_external_files=embed_external_files,
+        num_proc=None,
+        num_threads=num_threads,
+    )
+
+
+@pytest.mark.parametrize(
+    "source_shards, num_shards, expected_max_concurrent",
+    [(1, 3, 1), (3, 7, 3), (4, 2, 2), (4, 4, 3), (2, 7, 2), (5, 3, 3)],
+)
+def test_iterable_dataset_push_to_hub_with_threads_uploads_the_same_shards(
+    recorded_parquet_uploads, source_shards, num_shards, expected_max_concurrent
+):
+    dataset = Dataset.from_dict({"id": list(range(20))}).to_iterable_dataset(num_shards=source_shards)
+    uploads, max_concurrent = {}, {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        recorded_parquet_uploads.max_concurrent = 0
+        additions, _, _, split_info, _ = _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+        max_concurrent[num_threads] = recorded_parquet_uploads.max_concurrent
+        assert sorted(addition.path_in_repo for addition in additions) == sorted(uploads[num_threads])
+        assert split_info.num_examples == 20
+    assert sorted(uploads[0]) == [f"data/train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
+    assert uploads[3] == uploads[0]
+    assert max_concurrent[0] == 1
+    # each thread handles whole input shards
+    assert max_concurrent[3] == expected_max_concurrent
+
+
+def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_parquet_uploads, tmp_path):
+    data_dir = Path(__file__).parent / "features" / "data"
+    image_files = [data_dir / "test_image_rgb.jpg", data_dir / "test_image_rgba.png"]
+    audio_files = [
+        data_dir / "test_audio_44100.wav",
+        data_dir / "test_audio_16000.mp3",
+        data_dir / "test_audio_44100.mp3",
+    ]
+    num_rows = 6
+    features = Features({"image": Image(), "audio": Audio()})
+    dataset = (
+        Dataset.from_dict(
+            {
+                "image": [str(image_files[i % len(image_files)]) for i in range(num_rows)],
+                "audio": [str(audio_files[i % len(audio_files)]) for i in range(num_rows)],
+            }
+        )
+        .cast(features)  # casting the paths doesn't need Pillow or torchcodec, unlike encoding them
+        .to_iterable_dataset(num_shards=3)
+    )
+    uploads = {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        _push_iterable_parquet_shards_with_threads(
+            dataset, num_shards=3, num_threads=num_threads, embed_external_files=True
+        )
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+    assert uploads[3] == uploads[0]
+
+    # load the uploaded shards back: each row has the bytes of its own image and audio file
+    paths = []
+    for path_in_repo, content in sorted(uploads[3].items()):
+        paths.append(tmp_path / os.path.basename(path_in_repo))
+        paths[-1].write_bytes(content)
+    reloaded = Dataset.from_parquet([str(path) for path in paths], cache_dir=str(tmp_path / "cache"))
+    assert reloaded.features == features
+    reloaded = reloaded.cast(Features({"image": Image(decode=False), "audio": Audio(decode=False)}))
+    assert len(reloaded) == num_rows
+    for i, row in enumerate(reloaded):
+        image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
+        assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
+        assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
 
 
 def test_arrow_columns_remove_first_occurrence():
