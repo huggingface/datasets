@@ -17,7 +17,7 @@ import io
 import json
 import sys
 from collections.abc import Iterable
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Union
 
 import fsspec
 import numpy as np
@@ -27,7 +27,7 @@ import pyarrow.parquet as pq
 from fsspec.core import url_to_fs
 
 from . import config
-from .features import Audio, Features, Image, Pdf, Value, Video
+from .features import Audio, ClassLabel, Features, Image, Pdf, Value, Video
 from .features.features import (
     FeatureType,
     List,
@@ -38,6 +38,7 @@ from .features.features import (
     get_nested_type,
     list_of_np_array_to_pyarrow_listarray,
     numpy_to_pyarrow_listarray,
+    require_storage_cast,
     require_storage_embed,
     to_pyarrow_listarray,
 )
@@ -191,6 +192,27 @@ def get_parquet_column_options(features: Features, schema: pa.Schema) -> dict:
             else:
                 use_dictionary.append(leaf)
     return {"compression": compression, "use_dictionary": use_dictionary, "column_encoding": column_encoding}
+
+
+def _cast_arrow_column(
+    array: Union[pa.Array, pa.ChunkedArray], feature: FeatureType
+) -> Union[pa.Array, pa.ChunkedArray]:
+    # Shuffled batches can have one chunk per row. Combine them before the cast as _write_table
+    # would do afterwards. Keep chunk boundaries for custom storage casts such as Json, which
+    # samples each chunk. A top-level ClassLabel checks every integer in the column.
+    if (
+        isinstance(array, pa.ChunkedArray)
+        and array.num_chunks > 1
+        and array.type == get_nested_type(feature)
+        and (isinstance(feature, ClassLabel) or not require_storage_cast(feature))
+    ):
+        try:
+            combined = pa.table({"col": array}).combine_chunks()["col"]
+            return cast_array_to_feature(combined, feature)
+        except (ValueError, pa.ArrowCapacityError):
+            # Retry per chunk to report the first invalid label, as before.
+            pass
+    return cast_array_to_feature(array, feature)
 
 
 class SchemaInferenceError(ValueError):
@@ -783,7 +805,7 @@ class ArrowWriter:
             if isinstance(col_type, Value) and col_type.dtype == "null":
                 self._check_null_column(col, col_values)
             if isinstance(col_values, (pa.Array, pa.ChunkedArray)):
-                array = cast_array_to_feature(col_values, col_type) if col_type is not None else col_values
+                array = _cast_arrow_column(col_values, col_type) if col_type is not None else col_values
                 arrays.append(array)
                 inferred_features[col] = generate_from_arrow_type(col_values.type)
             else:
