@@ -13,7 +13,7 @@ import time
 from functools import partial
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import multiprocess as mp
 import numpy as np
@@ -5537,6 +5537,30 @@ def test_add_column():
     assert "b" in ds.features
     assert ds[0] == {"a": 1, "b": 3}
     assert ds[1] == {"a": 2, "b": 4}
+
+
+def test_map_survives_chmod_permission_error(tmp_path):
+    dataset = Dataset.from_dict({"a": [1, 2, 3]})
+    cache_file = tmp_path / "mapped.arrow"
+
+    with patch("datasets.arrow_dataset.os.chmod", side_effect=PermissionError) as chmod:
+        mapped = dataset.map(lambda row: {"b": row["a"] * 2}, cache_file_name=str(cache_file))
+
+    chmod.assert_called_once_with(str(cache_file), ANY)
+    assert cache_file.is_file()
+    assert mapped["b"][:] == [2, 4, 6]
+
+
+def test_select_survives_chmod_permission_error(tmp_path):
+    dataset = Dataset.from_dict({"a": [1, 2, 3]})
+    cache_file = tmp_path / "indices.arrow"
+
+    with patch("datasets.arrow_dataset.os.chmod", side_effect=PermissionError) as chmod:
+        selected = dataset.select([2, 0], indices_cache_file_name=str(cache_file))
+
+    chmod.assert_called_once_with(str(cache_file), ANY)
+    assert cache_file.is_file()
+    assert selected["a"][:] == [3, 1]
 
 
 def test_process_large_few_examples(tmp_path):
