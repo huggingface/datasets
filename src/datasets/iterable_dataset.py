@@ -5131,7 +5131,7 @@ class IterableDataset(DatasetInfoMixin):
         ```py
         >>> num_shards = dataset.num_shards
         >>> for index in range(num_shards):
-        ...     shard = dataset.shard(index, num_shards)
+        ...     shard = dataset.shard(num_shards=num_shards, index=index)
         ...     shard.to_json(f"path/of/my/dataset/data-{index:05d}.jsonl")
         ```
 
@@ -5221,7 +5221,7 @@ class IterableDataset(DatasetInfoMixin):
         ```py
         >>> num_shards = dataset.num_shards
         >>> for index in range(num_shards):
-        ...     shard = dataset.shard(index, num_shards)
+        ...     shard = dataset.shard(num_shards=num_shards, index=index)
         ...     shard.to_parquet(f"path/of/my/dataset/data-{index:05d}.parquet")
         ```
 
