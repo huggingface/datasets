@@ -32,8 +32,9 @@ def approximate_mode(class_counts, n_draws, rng):
     # they had, until we arrive at n_samples
     need_to_add = int(n_draws - floored.sum())
     if need_to_add > 0:
-        remainder = continuous - floored
-        values = np.sort(np.unique(remainder))[::-1]
+        total = int(class_counts.sum())
+        remainder = np.array([int(n_draws) * int(count) % total for count in class_counts], dtype=object)
+        values = sorted(set(remainder), reverse=True)
         # add according to remainder, but break ties
         # randomly to avoid biases
         for value in values:
