@@ -911,9 +911,9 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
                 if result is not False:
                     yield result
         finally:
-            # Related to https://github.com/apache/arrow/issues/45214
-            for future in futures:
-                future.result()
+            # Finish pending reads before releasing iterators (https://github.com/apache/arrow/issues/45214).
+            # Report errors only when the loop consumes the corresponding prefetch.
+            concurrent.futures.wait(futures)
             while iterators:
                 iterator = iterators.pop()
                 del iterator
@@ -986,9 +986,9 @@ class CyclingMultiSourcesExamplesIterable(_BaseExamplesIterable):
                 if result is not False:
                     yield result
         finally:
-            # Related to https://github.com/apache/arrow/issues/45214
-            for future in futures:
-                future.result()
+            # Finish pending reads before releasing iterators (https://github.com/apache/arrow/issues/45214).
+            # Report errors only when the loop consumes the corresponding prefetch.
+            concurrent.futures.wait(futures)
             while iterators:
                 iterator = iterators.pop()
                 del iterator
