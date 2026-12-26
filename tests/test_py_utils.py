@@ -330,3 +330,15 @@ def test_temporary_assignment_new_attribute():
     with temporary_assignment(foo, "new_attr", "BAR"):
         assert foo.new_attr == "BAR"
     assert not hasattr(foo, "new_attr")
+
+
+def test_temporary_assignment_cleanup_after_deletion_and_nesting():
+    obj = type("Obj", (), {})()
+    with temporary_assignment(obj, "new_attr", 1):
+        del obj.new_attr
+    assert not hasattr(obj, "new_attr")
+    with temporary_assignment(obj, "new_attr", 1):
+        with temporary_assignment(obj, "new_attr", 2):
+            assert obj.new_attr == 2
+        assert obj.new_attr == 1
+    assert not hasattr(obj, "new_attr")
