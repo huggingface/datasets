@@ -232,15 +232,28 @@ IterableDataset({
 
 The shards of the concatenated dataset are the shards of the input datasets.
 
-You can also concatenate two datasets horizontally by setting `axis=1` as long as the datasets have the same number of rows:
+To concatenate two streams horizontally, set `axis=1`. Use streams with the same number of rows and distinct column names. Rows are paired by position, so keep both streams in the same order:
 
 ```py
->>> from datasets import IterableDataset
->>> stories_ids = IterableDataset.from_dict({"ids": list(range(num_stories))})
->>> stories_with_ids = concatenate_datasets([stories, stories_ids], axis=1)
+>>> from datasets import IterableDataset, concatenate_datasets
+>>> passages = IterableDataset.from_dict({"text": ["First passage", "Second passage"]})
+>>> metadata = IterableDataset.from_dict({"doc_id": ["doc-a", "doc-b"]})
+>>> documents = concatenate_datasets([passages, metadata], axis=1)
+>>> list(documents)
+[{'text': 'First passage', 'doc_id': 'doc-a'}, {'text': 'Second passage', 'doc_id': 'doc-b'}]
 ```
 
-In this case, the concatenated dataset only has 1 shard, to avoid ending with unaligned shards from the input datasets.
+The result has one shard to keep the rows aligned across streams.
+
+If you only need a row number, use [`IterableDataset.map`] with `with_indices=True`. This adds the index as you iterate, without counting the rows or building a separate list of IDs:
+
+```py
+>>> numbered = passages.map(lambda example, idx: {"row": idx}, with_indices=True)
+>>> list(numbered.take(2))
+[{'text': 'First passage', 'row': 0}, {'text': 'Second passage', 'row': 1}]
+```
+
+The row number depends on the iteration order. Use a document ID from the source if you need a stable identifier across shuffles.
 
 ## Interleave
 
