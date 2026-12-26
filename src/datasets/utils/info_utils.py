@@ -71,6 +71,7 @@ def verify_splits(expected_splits: Optional[dict], recorded_splits: dict):
         {"expected": expected_splits[name], "recorded": recorded_splits[name]}
         for name in expected_splits
         if expected_splits[name].num_examples != recorded_splits[name].num_examples
+        or (expected_splits[name].num_bytes > 0 and expected_splits[name].num_bytes != recorded_splits[name].num_bytes)
     ]
     if len(bad_splits) > 0:
         raise NonMatchingSplitsSizesError(str(bad_splits))
