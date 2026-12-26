@@ -943,6 +943,49 @@ NESTED_COMPARISON = [
             Features({"label": List({"type": Value("string"), "score": Value("float64")})}),
         ],
     ],
+    # List(Struct) with a null field in one part should align with List(Struct)
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("null")})}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+    ],
+    # Reversed order: List(Struct) with null field first
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("null")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")})}),
+        ],
+    ],
+    # Fixed-length List should preserve length during alignment
+    [
+        [
+            Features({"a": List(Value("int64"), length=3)}),
+            Features({"a": List(Value("int64"), length=3)}),
+        ],
+        [
+            Features({"a": List(Value("int64"), length=3)}),
+            Features({"a": List(Value("int64"), length=3)}),
+        ],
+    ],
+    [
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("null")}, length=3)}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+        ],
+        [
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+            Features({"a": List({"x": Value("int64"), "y": Value("string")}, length=3)}),
+        ],
+    ],
 ]
 
 
