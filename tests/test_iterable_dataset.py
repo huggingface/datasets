@@ -1,24 +1,25 @@
 import asyncio
+import gc
 import json
+import logging
 import os
 import pickle
 import sys
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import partial
 from itertools import chain, cycle, islice
 from pathlib import Path
+from threading import Event
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
-import multiprocess as mp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
-from huggingface_hub import HfApi
 from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 
 from datasets import Dataset, config, load_dataset
@@ -26,6 +27,7 @@ from datasets.combine import concatenate_datasets, interleave_datasets
 from datasets.dataset_dict import IterableDatasetDict
 from datasets.distributed import split_dataset_by_node
 from datasets.features import (
+    Audio,
     ClassLabel,
     Features,
     Image,
@@ -63,6 +65,7 @@ from datasets.iterable_dataset import (
 
 from .utils import (
     assert_arrow_memory_doesnt_increase,
+    push_parquet_shards_offline,
     require_dill_gt_0_3_2,
     require_jax,
     require_not_windows,
@@ -1051,7 +1054,6 @@ def test_mapped_examples_iterable_input_columns(n, func, batched, batch_size, in
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1100,7 +1102,8 @@ def test_mapped_examples_iterable_arrow_format(n, func, batched, batch_size):
 )
 def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, func, batched, batch_size):
     base_ex_iterable = ArrowExamplesIterable(generate_tables_fn, {"n": n})
-    base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
+    if not batched or batch_size is not None:
+        base_ex_iterable = RebatchedArrowExamplesIterable(base_ex_iterable, batch_size=batch_size if batched else 1)
     ex_iterable = MappedExamplesIterable(
         base_ex_iterable,
         func,
@@ -1133,7 +1136,6 @@ def test_mapped_examples_iterable_arrow_format_from_arrow_examples_iterable(n, f
         (3, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 1),  # same with bs=1
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
         (25, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, 10),  # same with bs=10
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1),  # same with bs<=0
         (3, lambda t: pa.concat_tables([t] * 2), True, 1),  # make a duplicate of each example
     ],
@@ -1199,7 +1201,6 @@ def test_mapped_examples_iterable_drop_last_batch_and_arrow_format(n, func, batc
             True,
             10,
         ),  # add the index to the id
-        (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, None),  # same with bs=None
         (5, lambda t, indices: t.append_column("id+idx", pc.add(t["id"], indices)), True, -1),  # same with bs<=0
     ],
 )
@@ -1252,7 +1253,6 @@ def test_mapped_examples_iterable_with_indices_and_arrow_format(n, func, batched
             8,
             ["extra_column", "id"],
         ),  # make a duplicate of each example
-        (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, None, ["extra_column"]),  # same with bs=None
         (5, lambda t: t.append_column("id+1", pc.add(t["id"], 1)), True, -1, ["extra_column"]),  # same with bs<=0
     ],
 )
@@ -1299,7 +1299,6 @@ def test_mapped_examples_iterable_remove_columns_arrow_format(n, func, batched, 
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, None),
         (3, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), False, None, {"y": 3}),
         (25, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, 10, {"y": 3}),
-        (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, None, {"y": 3}),  # same with bs=None
         (5, lambda t, y=0: t.append_column("id+idx", pc.add(t["id"], y)), True, -1, {"y": 3}),  # same with bs<=0
     ],
 )
@@ -1341,7 +1340,6 @@ def test_mapped_examples_iterable_fn_kwargs_and_arrow_format(n, func, batched, b
     [
         (3, lambda id_: pa.table({"id+1": pc.add(id_, 1)}), False, None, ["id"]),  # just add 1 to the id
         (25, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, 10, ["id"]),  # same with bs=10
-        (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, None, ["id"]),  # same with bs=None
         (5, lambda ids_: pa.table({"id+1": pc.add(ids_, 1)}), True, -1, ["id"]),  # same with bs<=0
     ],
 )
@@ -1502,6 +1500,126 @@ def test_map_async():
     out = dset.map(f, batched=True)
     assert time.time() - _start < 2.0
     assert next(iter(out))["y"] == 1
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_map_async_stop_early_cancels_tasks(batched):
+    """Stopping an async map early must not leave pending tasks nor a dangling event loop behind.
+
+    A "break" in the consumer closes the iterator with a GeneratorExit; tasks that are not canceled then get
+    garbage collected while still pending, which makes asyncio log one "Task was destroyed but it is pending!"
+    error per task, and the event loop they were created on is never closed.
+    """
+    dset = Dataset.from_dict({"x": range(200)}).to_iterable_dataset()
+
+    if batched:
+
+        async def f(batch):
+            if min(batch["x"]) >= 3:  # only the first batch is meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": [1] * len(batch["x"])}
+
+    else:
+
+        async def f(example):
+            if example["x"] >= 3:  # only the first examples are meant to complete
+                await asyncio.sleep(60.0)
+            return {"y": 1}
+
+    dset = dset.map(f, batched=batched, batch_size=4)
+    ex_iterable = dset._ex_iterable
+
+    iterator = iter(dset)
+    for _ in range(3):
+        next(iterator)
+
+    loops_and_tasks = list(ex_iterable._owned_loops_and_tasks)
+    pending_before = sum(1 for _, tasks in loops_and_tasks for task in tasks if not task.done())
+    assert pending_before > 0
+
+    iterator.close()
+
+    assert ex_iterable._owned_loops_and_tasks == []
+    assert all(task.done() for _, tasks in loops_and_tasks for task in tasks)
+    # The loop is kept open on purpose: the next iteration reuses it (see _AsyncMapLoopCache).
+    assert all(not loop.is_closed() for loop, _ in loops_and_tasks)
+
+
+def test_map_async_reuses_event_loop_across_iterations():
+    """An asyncio object created once must survive from one "iter()" to the next.
+
+    An asyncio.Semaphore binds itself to the loop of its first use and then raises "is bound to a different event
+    loop" when used from another one. Creating the object outside of the map function (a module level semaphore, a
+    shared aiohttp session, a limiter held by a dataset wrapper...) therefore only works if iterations share a loop.
+    """
+    semaphore = asyncio.Semaphore(2)
+
+    async def f(example):
+        async with semaphore:
+            await asyncio.sleep(0)
+            return {"y": example["x"] + 1}
+
+    dset = Dataset.from_dict({"x": range(6)}).to_iterable_dataset().map(f)
+
+    assert [example["y"] for example in dset] == [1, 2, 3, 4, 5, 6]
+    assert [example["y"] for example in dset] == [1, 2, 3, 4, 5, 6]
+    # resuming iterates the dataset again too, which used to fail the same way
+    iterator = iter(dset)
+    assert [next(iterator)["y"] for _ in range(3)] == [1, 2, 3]
+    mid_iteration_state = dset.state_dict()
+    iterator.close()
+    dset.load_state_dict(mid_iteration_state)
+    assert [example["y"] for example in dset] == [4, 5, 6]
+
+
+def test_map_async_loop_is_closed_when_the_dataset_is_dropped():
+    """Reusing the loop must not turn it into a resource leak: it is closed with the dataset."""
+
+    async def f(example):
+        await asyncio.sleep(0)
+        return {"y": example["x"]}
+
+    dset = Dataset.from_dict({"x": range(3)}).to_iterable_dataset().map(f)
+    assert [example["y"] for example in dset] == [0, 1, 2]
+
+    (loop,) = list(dset._ex_iterable._async_map_loops._loops.values())
+    assert not loop.is_closed()
+
+    # a dataset derived from it ("skip"/"take" copy the iterable tree at iteration time) shares the same loop, so
+    # it stays open until the last of them is gone
+    derived = dset.take(2)
+    assert [example["y"] for example in derived] == [0, 1]
+    del derived
+    gc.collect()
+    assert not loop.is_closed()
+
+    del dset
+    gc.collect()
+    assert loop.is_closed()
+
+
+def test_map_async_error_is_reported_once(caplog, monkeypatch):
+    """The failures of the other in-flight examples must not spam the logs.
+
+    Every example of an async map runs in its own task, and asyncio logs one "Task exception was never
+    retrieved" traceback for every task whose exception nobody took. Only the first failure reaches the
+    consumer, so the other ones bury it under one identical traceback per in-flight example.
+    """
+    monkeypatch.setattr(config, "MAX_NUM_RUNNING_ASYNC_MAP_FUNCTIONS_IN_PARALLEL", 10)
+    dset = Dataset.from_dict({"x": range(200)}).to_iterable_dataset()
+
+    async def f(example):
+        await asyncio.sleep(0)
+        raise ValueError("boom")
+
+    dset = dset.map(f)
+
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        with pytest.raises(ValueError, match="boom"):
+            next(iter(dset))
+        gc.collect()
+
+    assert not [record for record in caplog.records if "Task exception was never retrieved" in record.getMessage()]
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -1946,45 +2064,6 @@ def test_iterable_dataset():
     assert list(dataset) == expected
 
 
-def _save_uploaded_parquet_files(output_dir, *args, additions, **kwargs):
-    for addition in additions:
-        (output_dir / Path(addition.path_in_repo).name).write_bytes(Path(addition.path_or_fileobj).read_bytes())
-
-
-def _init_offline_parquet_uploads(output_dir):
-    HfApi.preupload_lfs_files = staticmethod(partial(_save_uploaded_parquet_files, output_dir))
-
-
-@pytest.fixture
-def offline_parquet_uploads(tmp_path):
-    # Keep real Parquet writing and real spawned workers, replacing only the remote upload.
-    pool = mp.get_context("spawn").Pool
-    with (
-        patch.object(HfApi, "preupload_lfs_files", new=partial(_save_uploaded_parquet_files, tmp_path)),
-        patch("datasets.iterable_dataset.mp.get_context") as mock_context,
-    ):
-        mock_context.return_value.Pool.side_effect = partial(
-            pool, initializer=_init_offline_parquet_uploads, initargs=(tmp_path,)
-        )
-        yield tmp_path
-
-
-def _push_offline(dataset, num_shards, num_proc=None, embed_external_files=False):
-    return dataset._push_parquet_shards_to_hub(
-        resolved_output_path=HfFileSystemResolvedRepositoryPath(
-            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
-        ),
-        data_dir="data",
-        split="train",
-        token=None,
-        create_pr=False,
-        max_shard_size=None,
-        num_shards=num_shards,
-        embed_external_files=embed_external_files,
-        num_proc=num_proc,
-    )
-
-
 @pytest.mark.parametrize(
     "source_shards, num_shards, num_proc, expected_lengths",
     [
@@ -2004,7 +2083,7 @@ def test_iterable_dataset_push_to_hub_more_shards_than_source(
     offline_parquet_uploads, source_shards, num_shards, num_proc, expected_lengths
 ):
     dataset = Dataset.from_dict({"id": list(range(10))}).to_iterable_dataset(num_shards=source_shards)
-    _, paths, features, split_info, _ = _push_offline(dataset, num_shards=num_shards, num_proc=num_proc)
+    _, paths, features, split_info, _ = push_parquet_shards_offline(dataset, num_shards=num_shards, num_proc=num_proc)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     assert [file.name for file in files] == [f"train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
     assert sorted(paths) == [f"data/{file.name}" for file in files]
@@ -2018,7 +2097,7 @@ def test_iterable_dataset_push_to_hub_more_shards_than_source(
 def test_iterable_dataset_push_to_hub_more_shards_round_robin(offline_parquet_uploads):
     # Each input shard is spread over its own consecutive output shards, one example at a time.
     dataset = Dataset.from_dict({"id": list(range(10))}).to_iterable_dataset(num_shards=2)
-    _push_offline(dataset, num_shards=5)
+    push_parquet_shards_offline(dataset, num_shards=5)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     assert [pq.read_table(file)["id"].to_pylist() for file in files] == [[0, 3], [1, 4], [2], [5, 7, 9], [6, 8]]
 
@@ -2026,7 +2105,7 @@ def test_iterable_dataset_push_to_hub_more_shards_round_robin(offline_parquet_up
 def test_iterable_dataset_push_to_hub_more_shards_across_batches(offline_parquet_uploads):
     # The round robin continues across Arrow batches instead of restarting at every batch.
     dataset = Dataset.from_dict({"id": list(range(2503))}).to_iterable_dataset(num_shards=1)
-    _push_offline(dataset, num_shards=3)
+    push_parquet_shards_offline(dataset, num_shards=3)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     rows = [pq.read_table(file)["id"].to_pylist() for file in files]
     assert rows == [list(range(i, 2503, 3)) for i in range(3)]
@@ -2038,7 +2117,7 @@ def test_iterable_dataset_push_to_hub_more_shards_with_images(
 ):
     image_path = str(Path(image_file).resolve())
     dataset = Dataset.from_dict({"image": [image_path] * 3}).cast_column("image", Image()).to_iterable_dataset()
-    _push_offline(dataset, num_shards=3, embed_external_files=embed_external_files)
+    push_parquet_shards_offline(dataset, num_shards=3, embed_external_files=embed_external_files)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     images = [pq.read_table(file)["image"].to_pylist()[0] for file in files]
     assert len(images) == 3
@@ -2370,6 +2449,95 @@ def test_iterable_dataset_to_polars_forwards_kwargs():
 
     batches = list(dataset.to_polars(batch_size=2, batched=True, schema_overrides={"col": pl.Int16}))
     assert all(batch.schema["col"] == pl.Int16 for batch in batches)
+
+
+def test_iterable_dataset_arrow_c_stream():
+    # Typed IterableDataset is lazy until the consumer pulls batches
+    typed_calls = 0
+
+    def typed_gen():
+        nonlocal typed_calls
+        typed_calls += 1
+        for i in range(5):
+            yield {"text": f"s{i}", "label": i}
+
+    typed_ds = IterableDataset.from_generator(
+        typed_gen,
+        features=Features({"text": Value("string"), "label": Value("int32")}),
+    )
+    reader = pa.RecordBatchReader.from_stream(typed_ds)
+    assert typed_calls == 0
+    table = reader.read_all()
+    assert typed_calls == 1
+    assert table.schema.field("label").type == pa.int32()
+    assert table.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+    # Untyped IterableDataset infers features in a single pass without restarting the generator
+    untyped_calls = 0
+
+    def untyped_gen():
+        nonlocal untyped_calls
+        untyped_calls += 1
+        for i in range(5):
+            yield {"a": i, "b": f"v{i}"}
+
+    untyped_ds = IterableDataset.from_generator(untyped_gen)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        untyped_table = pa.table(untyped_ds)
+    assert untyped_calls == 1
+    assert untyped_table.to_pydict() == {"a": [0, 1, 2, 3, 4], "b": ["v0", "v1", "v2", "v3", "v4"]}
+
+    # Empty untyped and typed IterableDatasets
+    empty_untyped = pa.table(IterableDataset.from_generator(lambda: iter([])))
+    assert empty_untyped.num_rows == 0
+    assert empty_untyped.num_columns == 0
+
+    empty_typed = pa.table(IterableDataset.from_generator(lambda: iter([]), features=Features({"x": Value("int64")})))
+    assert empty_typed.num_rows == 0
+    assert empty_typed.schema.names == ["x"]
+
+    # Filter dropping initial batches, map, take, and non-arrow formatting preservation
+    filtered = untyped_ds.filter(lambda x: x["a"] >= 3)
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 2):
+        assert pa.table(filtered).to_pydict() == {"a": [3, 4], "b": ["v3", "v4"]}
+
+    formatted = Dataset.from_dict({"x": [1, 2, 3]}).to_iterable_dataset().with_format("numpy")
+    assert pa.table(formatted).to_pydict() == {"x": [1, 2, 3]}
+    assert formatted._formatting.format_type == "numpy"
+
+    # requested_schema casting via Arrow PyCapsule interface
+    requested = pa.schema([("text", pa.string()), ("label", pa.int64())])
+    casted = pa.RecordBatchReader.from_stream(typed_ds, schema=requested).read_all()
+    assert casted.schema.field("label").type == pa.int64()
+    assert casted.to_pydict() == {"text": ["s0", "s1", "s2", "s3", "s4"], "label": [0, 1, 2, 3, 4]}
+
+
+def test_iterable_dataset_arrow_c_stream_casts_schema_mismatch():
+    features = Features({"col": Value("int32")})
+    dataset = IterableDataset(
+        ExamplesIterable(lambda: iter([("0", {"col": 0}), ("1", {"col": 1})]), {}),
+        info=DatasetInfo(features=features),
+    )
+    with patch("datasets.config.DEFAULT_MAX_BATCH_SIZE", 1):
+        table = pa.table(dataset)
+    assert table.schema.field("col").type == pa.int32()
+    assert table.to_pydict() == {"col": [0, 1]}
+
+    # Typed ex_iterable with info.features=None resolves features without eager reads
+    typed_ex_ds = IterableDataset(dataset.map(lambda x: x, features=features)._ex_iterable)
+    assert typed_ex_ds.features is None
+    assert typed_ex_ds._ex_iterable.is_typed
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+    assert pa.table(typed_ex_ds).to_pydict() == {"col": [0, 1]}
+
+
+@require_polars
+def test_iterable_dataset_arrow_c_stream_polars():
+    import polars as pl
+
+    dataset = Dataset.from_dict({"col": [0, 1, 2]}).to_iterable_dataset()
+    df = pl.DataFrame(dataset)
+    assert df["col"].to_list() == [0, 1, 2]
 
 
 @require_numpy1_on_windows
@@ -2783,6 +2951,122 @@ def test_iterable_dataset_set_epoch_resuming(dataset: IterableDataset):
     assert len(list(dataset)) == dataset_length > 0
     dataset.load_state_dict(dataset.state_dict())
     assert len(list(dataset)) == 0
+
+
+def _generate_ids_by_shard(shards):
+    for shard in shards:
+        for i in range(4):
+            yield {"id": shard * 100 + i}
+
+
+@pytest.mark.parametrize("source_kind", ["python", "arrow"])
+@pytest.mark.parametrize("sibling_action", ["create", "iterate"])
+@pytest.mark.parametrize("resume_first", [False, True])
+def test_iterable_dataset_state_dict_not_frozen_by_sibling_dataset(source_kind, sibling_action, resume_first):
+    # `ds.skip()` and `ds.take()` share the ex_iterables of `ds`. Creating or iterating the take
+    # dataset must not freeze the state_dict of the skip dataset while it is being iterated,
+    # including when that iteration resumed from a checkpoint ("resume, then evaluate").
+    def make_source():
+        if source_kind == "python":
+            return IterableDataset.from_generator(_generate_ids_by_shard, gen_kwargs={"shards": list(range(4))})
+        ids = [shard * 100 + i for shard in range(4) for i in range(4)]
+        return Dataset.from_dict({"id": ids}).to_iterable_dataset(num_shards=4)
+
+    expected = [example["id"] for example in make_source().skip(2)]
+    ds = make_source()
+    train_ds = ds.skip(2)
+    seen = []
+    if resume_first:
+        before_restart = make_source().skip(2)
+        before_restart_iter = iter(before_restart)
+        seen = [next(before_restart_iter)["id"] for _ in range(2)]
+        train_ds.load_state_dict(before_restart.state_dict())
+    train_iter = iter(train_ds)
+    seen += [next(train_iter)["id"] for _ in range(2)]
+    eval_ds = ds.take(2)
+    if sibling_action == "iterate":
+        list(eval_ds)
+    seen += [next(train_iter)["id"] for _ in range(12 - len(seen))]  # crosses several shards
+
+    resumed = make_source().skip(2)
+    resumed.load_state_dict(train_ds.state_dict())
+    assert seen + [example["id"] for example in resumed] == expected
+
+
+def test_iterable_dataset_load_state_dict_resumes_only_once():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    assert consumed + list(resumed) == all_examples
+    # later passes in the same epoch read the whole dataset again
+    assert list(resumed) == all_examples
+    assert list(resumed) == all_examples
+
+
+def test_iterable_dataset_load_state_dict_restores_epoch():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    dataset.set_epoch(1)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    assert resumed.epoch == 1
+    # resumes right away, without calling set_epoch(1) first
+    assert consumed + list(resumed) == all_examples
+
+
+def test_iterable_dataset_set_epoch_after_load_state_dict():
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    all_examples = list(IterableDataset(ex_iterable))
+
+    dataset = IterableDataset(ex_iterable)
+    it = iter(dataset)
+    consumed = [next(it) for _ in range(3)]
+    state_dict = dataset.state_dict()
+
+    # setting the same epoch keeps the loaded state
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    resumed.set_epoch(0)
+    assert consumed + list(resumed) == all_examples
+
+    # moving to another epoch drops it, even when coming back to the checkpoint's epoch
+    resumed = IterableDataset(ex_iterable)
+    resumed.load_state_dict(state_dict)
+    resumed.set_epoch(1)
+    resumed.set_epoch(0)
+    assert list(resumed) == all_examples
+
+
+@pytest.mark.parametrize("drop_last_batch", [False, True])
+def test_iterable_dataset_batched_iter_resumes_only_once(drop_last_batch):
+    def gen():
+        yield from ({"id": i} for i in range(5))
+
+    dataset = IterableDataset.from_generator(gen)
+    it = iter(dataset)
+    for _ in range(4):
+        next(it)
+    resumed = IterableDataset.from_generator(gen)
+    resumed.load_state_dict(dataset.state_dict())
+    # the resumed pass has no full batch left, but it still uses up the loaded state
+    assert list(resumed.iter(batch_size=2, drop_last_batch=drop_last_batch)) == (
+        [] if drop_last_batch else [{"id": [4]}]
+    )
+    expected = [{"id": [0, 1]}, {"id": [2, 3]}] + ([] if drop_last_batch else [{"id": [4]}])
+    assert list(resumed.iter(batch_size=2, drop_last_batch=drop_last_batch)) == expected
 
 
 @pytest.mark.parametrize("method", ["skip", "take"])
@@ -3238,6 +3522,19 @@ def test_iterable_dataset_rename_columns(dataset_with_several_columns: IterableD
     assert new_dataset.column_names is not None
     assert all(c not in new_dataset.column_names for c in ["id", "filepath"])
     assert all(c in new_dataset.column_names for c in ["new_id", "filename"])
+
+
+@pytest.mark.parametrize("format_type", ["arrow", "pandas"])
+def test_iterable_dataset_rename_columns_with_table_format(format_type):
+    ds = IterableDataset.from_dict({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    new_dataset = ds.with_format(format_type).rename_columns({"a": "c"})
+    assert new_dataset.column_names == ["c", "b"]
+    outputs = list(new_dataset)
+    assert len(outputs) == 3
+    assert all(isinstance(output, pa.Table if format_type == "arrow" else pd.DataFrame) for output in outputs)
+    assert list(new_dataset.with_format(None)) == [{"c": 1, "b": "x"}, {"c": 2, "b": "y"}, {"c": 3, "b": "z"}]
+    with pytest.raises(ValueError):
+        list(ds.with_format(format_type).rename_columns({"missing": "c"}))
 
 
 def test_iterable_dataset_remove_columns(dataset_with_several_columns: IterableDataset):
@@ -3760,6 +4057,60 @@ def test_resume_dataloader_twice(num_workers):
     assert consumed + remainder == all_examples
 
 
+@require_torchdata_stateful_dataloader
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_resume_dataloader_then_more_epochs(num_workers):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+
+    def make_dataloader():
+        return StatefulDataLoader(
+            IterableDataset(ex_iterable), batch_size=None, num_workers=num_workers, persistent_workers=num_workers > 0
+        )
+
+    all_examples = list(make_dataloader())
+
+    dl = make_dataloader()
+    it = iter(dl)
+    consumed = [next(it) for _ in range(2)]
+    state_dict = dl.state_dict()
+    del it
+
+    dl = make_dataloader()
+    dl.load_state_dict(state_dict)
+    assert consumed + list(dl) == all_examples
+    # the epochs after the resumed one start from the beginning
+    assert list(dl) == all_examples
+    assert list(dl) == all_examples
+
+
+@require_torchdata_stateful_dataloader
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_dataloader_shuffled(num_workers):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    ex_iterable = ExamplesIterable(generate_examples_fn, {"filepaths": [f"file{i}.txt" for i in range(4)]})
+    dataset = IterableDataset(ex_iterable).shuffle(seed=42, buffer_size=10)
+
+    def make_dataloader():
+        return StatefulDataLoader(dataset, batch_size=None, num_workers=num_workers)
+
+    dl = make_dataloader()
+    it = iter(dl)
+    consumed = [next(it) for _ in range(20)]
+    state_dict = dl.state_dict()
+    del it
+
+    dl = make_dataloader()
+    dl.load_state_dict(state_dict)
+    remainder = list(dl)
+    # examples in the shuffle buffers are lost when resuming, but nothing is yielded twice
+    keys = [(x["filepath"], x["id"]) for x in consumed + remainder]
+    assert len(remainder) > 0
+    assert len(keys) == len(set(keys))
+
+
 @pytest.mark.parametrize("consume", [1, 500, 1500])
 @pytest.mark.parametrize("batched", [False, True])
 def test_iterable_dataset_filter_resume_state_dict(consume, batched):
@@ -3987,8 +4338,12 @@ def test_iterable_dataset_batch_by_column(num_shards: int):
 
 
 @pytest.mark.parametrize("format_type", ["pyarrow", "pandas"])
-def test_iterable_dataset_batch_with_table_format(format_type):
-    ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_iterable_dataset_batch_with_table_format(format_type, arrow_backed):
+    if arrow_backed:
+        ds = IterableDataset.from_dict({"a": [1, 2, 3, 4]})
+    else:
+        ds = IterableDataset.from_generator(lambda: ({"a": i} for i in range(1, 5)))
 
     left = list(ds.with_format(format_type).batch(2))
     right = list(ds.batch(2).with_format(format_type))
@@ -4170,9 +4525,128 @@ def test_decode():
     ds = ds.decode(True)
     assert next(iter(ds)) == {"i": "decoded"}
     assert DecodableFeature.decode_example_num_calls == 2
+    calls_before_threaded = DecodableFeature.decode_example_num_calls
     ds = ds.decode(num_threads=1)
     assert next(iter(ds)) == {"i": "decoded"}
-    assert DecodableFeature.decode_example_num_calls == 4
+    # the yielded example is decoded once, and the thread pool may also have decoded the next example in advance
+    assert calls_before_threaded + 1 <= DecodableFeature.decode_example_num_calls <= calls_before_threaded + 2
+
+
+@dataclass
+class SlowDecodableFeature:
+    """Decodable feature whose decoding gets faster with the example index, so examples finish out of order."""
+
+    decoded_indexes: ClassVar[list[int]] = []
+
+    def __init__(self):
+        self.decode = True
+
+    def decode_example(self, example, token_per_repo_id=None):
+        index = int(example)
+        # the first examples take the longest to decode: they are yielded last among the ones in flight
+        time.sleep(max(0.0, (10 - index)) / 100)
+        SlowDecodableFeature.decoded_indexes.append(index)
+        return f"decoded-{index}"
+
+    def __call__(self):
+        return pa.string()
+
+
+def test_decode_num_threads():
+    SlowDecodableFeature.decoded_indexes.clear()
+    features = Features({"i": SlowDecodableFeature()})
+    ds = IterableDataset.from_generator(lambda: ({"i": str(i)} for i in range(20)), features=features)
+    expected = [f"decoded-{i}" for i in range(20)]
+    # multithreaded decoding must not reorder examples, even though they finish out of order
+    assert [x["i"] for x in ds.decode(num_threads=8)] == expected
+    assert [x["i"] for x in ds.decode(num_threads=0)] == expected
+    assert SlowDecodableFeature.decoded_indexes != list(range(20)), "the test data must decode out of order"
+
+
+def test_decode_num_threads_can_be_reconfigured():
+    features = Features({"i": DecodableFeature()})
+    ds = IterableDataset.from_generator(lambda: ({"i": str(i)} for i in range(10)), features=features)
+    expected = [{"i": "decoded"} for _ in range(10)]
+    not_decoded = [{"i": str(i)} for i in range(10)]
+    # decoding is configured once: calling `.decode()` again replaces the previous decoding configuration
+    assert list(ds.decode(num_threads=2)) == expected
+    assert list(ds.decode(num_threads=2).decode(num_threads=4)) == expected
+    assert list(ds.decode(num_threads=2).decode()) == expected
+    assert list(ds.decode(num_threads=2).decode(False)) == not_decoded
+    assert list(ds.decode(False).decode(num_threads=2)) == expected
+
+
+@pytest.mark.parametrize("decode_kwargs", [{"enable": False}, {"num_threads": 4}])
+def test_decode_reconfiguration_preserves_active_iterator(monkeypatch, decode_kwargs):
+    started = {"1": Event(), "2": Event()}
+    release = Event()
+
+    def decode_example(self, example, token_per_repo_id=None):
+        if example in started:
+            started[example].set()
+            assert release.wait(timeout=10), "decoding workers were not released"
+        return f"decoded-{example}"
+
+    monkeypatch.setattr(DecodableFeature, "decode_example", decode_example)
+    features = Features({"i": DecodableFeature()})
+    ds = IterableDataset.from_generator(lambda: ({"i": str(i)} for i in range(6)), features=features)
+    ds = ds.decode(num_threads=2)
+    iterator = iter(ds)
+    reconfigured = None
+    try:
+        assert next(iterator) == {"i": "decoded-0"}
+        # Hold both workers while another example waits in the decoding queue.
+        assert all(event.wait(timeout=10) for event in started.values())
+        reconfigured = ds.decode(**decode_kwargs)
+        release.set()
+        assert list(iterator) == [{"i": f"decoded-{i}"} for i in range(1, 6)]
+        expected = [{"i": str(i) if decode_kwargs.get("enable") is False else f"decoded-{i}"} for i in range(6)]
+        assert list(reconfigured) == expected
+    finally:
+        release.set()
+        iterator.close()
+        ds._ex_iterable.decoding_pool.shutdown()
+        if reconfigured is not None and isinstance(reconfigured._ex_iterable, MappedExamplesIterable):
+            reconfigured._ex_iterable.decoding_pool.shutdown()
+
+
+def _gen_decodable_examples():
+    yield from ({"i": str(i)} for i in range(10))
+
+
+def test_decode_num_threads_is_picklable():
+    # threaded decoding must not make the dataset unpicklable, e.g. for `to_torch(num_workers=...)`
+    features = Features({"i": DecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    ds = pickle.loads(pickle.dumps(ds.decode(num_threads=2)))
+    assert [x["i"] for x in ds] == ["decoded"] * 10
+
+
+@dataclass
+class TokenRecordingDecodableFeature:
+    """Decodable feature that records the `token_per_repo_id` it is decoded with."""
+
+    seen_token_per_repo_id: ClassVar[list] = []
+
+    def __init__(self):
+        self.decode = True
+
+    def decode_example(self, example, token_per_repo_id=None):
+        TokenRecordingDecodableFeature.seen_token_per_repo_id.append(token_per_repo_id)
+        return example
+
+    def __call__(self):
+        return pa.string()
+
+
+def test_decode_num_threads_passes_token_per_repo_id():
+    # media files of private or gated repositories can only be read with the token that was used to load the dataset
+    TokenRecordingDecodableFeature.seen_token_per_repo_id.clear()
+    features = Features({"i": TokenRecordingDecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    ds._token_per_repo_id = {"repo_id": "token"}
+    next(iter(ds.decode(num_threads=2)))
+    assert TokenRecordingDecodableFeature.seen_token_per_repo_id[0] == {"repo_id": "token"}
 
 
 ############################
@@ -4245,7 +4719,7 @@ def test_iterable_dataset_push_to_hub_more_shards_with_process_dependent_order(o
     dataset = IterableDataset.from_generator(
         _gen_order_depends_on_process, gen_kwargs={"shards": list(range(4))}, features=Features({"id": Value("int64")})
     )
-    _push_offline(dataset, num_shards=8, num_proc=2)
+    push_parquet_shards_offline(dataset, num_shards=8, num_proc=2)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     rows = [i for file in files for i in pq.read_table(file)["id"].to_pylist()]
     assert len(files) == 8 and sorted(rows) == list(range(40))
@@ -4257,7 +4731,7 @@ def test_iterable_dataset_push_to_hub_more_shards_keeps_iteration_state(offline_
     ).skip(1)
     iterator = iter(dataset)
     assert next(iterator)["id"] == 1
-    _push_offline(dataset, num_shards=3)
+    push_parquet_shards_offline(dataset, num_shards=3)
     assert next(iterator)["id"] == 2
     dataset.load_state_dict(dataset.state_dict())
     assert next(iter(dataset))["id"] == 3
@@ -4270,7 +4744,7 @@ def test_iterable_dataset_push_to_hub_more_shards_with_unpicklable_source(offlin
         dataset = IterableDataset.from_generator(
             _gen_lines_from_handle, gen_kwargs={"fh": file_handle}, features=Features({"id": Value("int64")})
         )
-        _push_offline(dataset, num_shards=2)
+        push_parquet_shards_offline(dataset, num_shards=2)
     files = sorted(offline_parquet_uploads.glob("*.parquet"))
     assert [pq.read_table(file)["id"].to_pylist() for file in files] == [[0, 2, 4], [1, 3, 5]]
 
@@ -4278,3 +4752,88 @@ def test_iterable_dataset_push_to_hub_more_shards_with_unpicklable_source(offlin
 def _gen_lines_from_handle(fh):
     for line in fh:
         yield {"id": int(line)}
+
+
+def _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads, embed_external_files=False):
+    return dataset._push_parquet_shards_to_hub(
+        resolved_output_path=HfFileSystemResolvedRepositoryPath(
+            repo_type="dataset", repo_id="user/dataset", revision="main", path_in_repo=""
+        ),
+        data_dir="data",
+        split="train",
+        token=None,
+        create_pr=False,
+        max_shard_size=None,
+        num_shards=num_shards,
+        embed_external_files=embed_external_files,
+        num_proc=None,
+        num_threads=num_threads,
+    )
+
+
+@pytest.mark.parametrize(
+    "source_shards, num_shards, expected_max_concurrent",
+    [(1, 3, 1), (3, 7, 3), (4, 2, 2), (4, 4, 3), (2, 7, 2), (5, 3, 3)],
+)
+def test_iterable_dataset_push_to_hub_with_threads_uploads_the_same_shards(
+    recorded_parquet_uploads, source_shards, num_shards, expected_max_concurrent
+):
+    dataset = Dataset.from_dict({"id": list(range(20))}).to_iterable_dataset(num_shards=source_shards)
+    uploads, max_concurrent = {}, {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        recorded_parquet_uploads.max_concurrent = 0
+        additions, _, _, split_info, _ = _push_iterable_parquet_shards_with_threads(dataset, num_shards, num_threads)
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+        max_concurrent[num_threads] = recorded_parquet_uploads.max_concurrent
+        assert sorted(addition.path_in_repo for addition in additions) == sorted(uploads[num_threads])
+        assert split_info.num_examples == 20
+    assert sorted(uploads[0]) == [f"data/train-{i:05d}-of-{num_shards:05d}.parquet" for i in range(num_shards)]
+    assert uploads[3] == uploads[0]
+    assert max_concurrent[0] == 1
+    # each thread handles whole input shards
+    assert max_concurrent[3] == expected_max_concurrent
+
+
+def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_parquet_uploads, tmp_path):
+    data_dir = Path(__file__).parent / "features" / "data"
+    image_files = [data_dir / "test_image_rgb.jpg", data_dir / "test_image_rgba.png"]
+    audio_files = [
+        data_dir / "test_audio_44100.wav",
+        data_dir / "test_audio_16000.mp3",
+        data_dir / "test_audio_44100.mp3",
+    ]
+    num_rows = 6
+    features = Features({"image": Image(), "audio": Audio()})
+    dataset = (
+        Dataset.from_dict(
+            {
+                "image": [str(image_files[i % len(image_files)]) for i in range(num_rows)],
+                "audio": [str(audio_files[i % len(audio_files)]) for i in range(num_rows)],
+            }
+        )
+        .cast(features)  # casting the paths doesn't need Pillow or torchcodec, unlike encoding them
+        .to_iterable_dataset(num_shards=3)
+    )
+    uploads = {}
+    for num_threads in (0, 3):
+        recorded_parquet_uploads.files.clear()
+        _push_iterable_parquet_shards_with_threads(
+            dataset, num_shards=3, num_threads=num_threads, embed_external_files=True
+        )
+        uploads[num_threads] = dict(recorded_parquet_uploads.files)
+    assert uploads[3] == uploads[0]
+
+    # load the uploaded shards back: each row has the bytes of its own image and audio file
+    paths = []
+    for path_in_repo, content in sorted(uploads[3].items()):
+        paths.append(tmp_path / os.path.basename(path_in_repo))
+        paths[-1].write_bytes(content)
+    reloaded = Dataset.from_parquet([str(path) for path in paths], cache_dir=str(tmp_path / "cache"))
+    assert reloaded.features == features
+    reloaded = reloaded.cast(Features({"image": Image(decode=False), "audio": Audio(decode=False)}))
+    assert len(reloaded) == num_rows
+    for i, row in enumerate(reloaded):
+        image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
+        assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
+        assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}

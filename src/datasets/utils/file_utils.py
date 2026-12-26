@@ -538,7 +538,7 @@ def _get_extraction_protocol_with_magic_number(f) -> Optional[str]:
 def _get_extraction_protocol(urlpath: str, download_config: Optional[DownloadConfig] = None) -> Optional[str]:
     # get inner file: zip://train-00000.json.gz::https://foo.bar/data.zip -> zip://train-00000.json.gz
     urlpath = str(urlpath)
-    path = urlpath.split("::")[0]
+    path = [hop for i, hop in enumerate(reversed(urlpath.split("::"))) if "://" in hop or i == 0][-1]
     extension = _get_path_extension(path)
     if (
         extension in BASE_KNOWN_EXTENSIONS
@@ -581,9 +581,11 @@ def xjoin(a, *p):
         zip://folder1/file.txt::https://host.com/archive.zip
     """
     a, *b = str(a).split("::")
-    if is_local_path(a):
+    if not b and is_local_path(a):
         return os.path.join(a, *p)
     else:
+        if b and "://" not in a:
+            a += "://"
         a = posixpath.join(a, *p)
         return "::".join([a] + b)
 
@@ -608,7 +610,7 @@ def xdirname(a):
         zip://folder1::https://host.com/archive.zip
     """
     a, *b = str(a).split("::")
-    if is_local_path(a):
+    if not b and is_local_path(a):
         a = os.path.dirname(Path(a).as_posix())
     else:
         a = posixpath.dirname(a)
@@ -631,13 +633,13 @@ def xexists(urlpath: str, download_config: Optional[DownloadConfig] = None):
     """
 
     main_hop, *rest_hops = _as_str(urlpath).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.path.exists(main_hop)
     else:
         urlpath, storage_options = _prepare_path_and_storage_options(urlpath, download_config=download_config)
         main_hop, *rest_hops = urlpath.split("::")
-        fs, *_ = url_to_fs(urlpath, **storage_options)
-        return fs.exists(main_hop)
+        fs, urlpath = url_to_fs(urlpath, **storage_options)
+        return fs.exists(urlpath)
 
 
 def xbasename(a):
@@ -660,7 +662,7 @@ def xbasename(a):
         file.txt
     """
     a, *b = str(a).split("::")
-    if is_local_path(a):
+    if not b and is_local_path(a):
         return os.path.basename(Path(a).as_posix())
     else:
         return posixpath.basename(a)
@@ -686,7 +688,7 @@ def xsplit(a):
         ('zip://folder1::https://host.com/archive.zip', 'file.txt')
     """
     a, *b = str(a).split("::")
-    if is_local_path(a):
+    if not b and is_local_path(a):
         return os.path.split(Path(a).as_posix())
     else:
         a, tail = posixpath.split(a)
@@ -713,7 +715,7 @@ def xsplitext(a):
         ('zip://folder1/file::https://host.com/archive.zip', '.txt')
     """
     a, *b = str(a).split("::")
-    if is_local_path(a):
+    if not b and is_local_path(a):
         return os.path.splitext(Path(a).as_posix())
     else:
         a, ext = posixpath.splitext(a)
@@ -731,13 +733,13 @@ def xisfile(path, download_config: Optional[DownloadConfig] = None) -> bool:
         `bool`
     """
     main_hop, *rest_hops = str(path).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.path.isfile(path)
     else:
         path, storage_options = _prepare_path_and_storage_options(path, download_config=download_config)
         main_hop, *rest_hops = path.split("::")
-        fs, *_ = url_to_fs(path, **storage_options)
-        return fs.isfile(main_hop)
+        fs, urlpath = url_to_fs(path, **storage_options)
+        return fs.isfile(urlpath)
 
 
 def xgetsize(path, download_config: Optional[DownloadConfig] = None) -> int:
@@ -751,14 +753,14 @@ def xgetsize(path, download_config: Optional[DownloadConfig] = None) -> int:
         `int`: optional
     """
     main_hop, *rest_hops = str(path).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.path.getsize(path)
     else:
         path, storage_options = _prepare_path_and_storage_options(path, download_config=download_config)
         main_hop, *rest_hops = path.split("::")
-        fs, *_ = fs, *_ = url_to_fs(path, **storage_options)
+        fs, urlpath = url_to_fs(path, **storage_options)
         try:
-            size = fs.size(main_hop)
+            size = fs.size(urlpath)
         except huggingface_hub.utils.EntryNotFoundError:
             raise FileNotFoundError(f"No such file: {path}")
         if size is None:
@@ -779,16 +781,16 @@ def xisdir(path, download_config: Optional[DownloadConfig] = None) -> bool:
         `bool`
     """
     main_hop, *rest_hops = str(path).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.path.isdir(path)
     else:
         path, storage_options = _prepare_path_and_storage_options(path, download_config=download_config)
         main_hop, *rest_hops = path.split("::")
-        fs, *_ = fs, *_ = url_to_fs(path, **storage_options)
-        inner_path = main_hop.split("://")[-1]
+        fs, urlpath = url_to_fs(path, **storage_options)
+        inner_path = main_hop.split("://", 1)[-1]
         if not inner_path.strip("/"):
             return True
-        return fs.isdir(inner_path)
+        return fs.isdir(urlpath)
 
 
 def xrelpath(path, start=None):
@@ -802,7 +804,7 @@ def xrelpath(path, start=None):
         `str`
     """
     main_hop, *rest_hops = str(path).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.path.relpath(main_hop, start=start) if start else os.path.relpath(main_hop)
     else:
         return posixpath.relpath(main_hop, start=str(start).split("::")[0]) if start else os.path.relpath(main_hop)
@@ -940,14 +942,16 @@ def xopen(file: str, mode="r", *args, download_config: Optional[DownloadConfig] 
     """Extend `open` function to support remote files using `fsspec`.
 
     It also has a retry mechanism in case connection fails.
-    The `args` and `kwargs` are passed to `fsspec.open`, except `token` which is used for queries to private repos on huggingface.co
+    Local files are opened with `open(file, mode, *args, **kwargs)`. For other files, the text mode arguments
+    `encoding`, `errors` and `newline` are passed to the file opened by `fsspec`, and the other `kwargs` are used as
+    `fsspec` storage options.
 
     Args:
         file (`str`): Path name of the file to be opened.
         mode (`str`, *optional*, default "r"): Mode in which the file is opened.
-        *args: Arguments to be passed to `fsspec.open`.
+        *args: Arguments to be passed to `open` for local files.
         download_config : mainly use token or storage_options to support different platforms and auth types.
-        **kwargs: Keyword arguments to be passed to `fsspec.open`.
+        **kwargs: Keyword arguments to be passed to `open` for local files, or to `fsspec` for other files (see above).
 
     Returns:
         file object
@@ -955,12 +959,16 @@ def xopen(file: str, mode="r", *args, download_config: Optional[DownloadConfig] 
     # This works as well for `xopen(str(Path(...)))`
     file_str = _as_str(file)
     main_hop, *rest_hops = file_str.split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         # ignore fsspec-specific kwargs
         kwargs.pop("block_size", None)
         return open(main_hop, mode, *args, **kwargs)
     # add headers and cookies for authentication on the HF Hub and for Google Drive
     file, storage_options = _prepare_path_and_storage_options(file_str, download_config=download_config)
+    # text mode arguments are for the opened file, not for the filesystem
+    text_kwargs = {key: kwargs.pop(key) for key in ("encoding", "errors", "newline") if key in kwargs}
+    if "b" in mode:
+        text_kwargs = {}
     kwargs = {**kwargs, **(storage_options or {})}
 
     max_retries = config.STREAMING_OPEN_MAX_RETRIES
@@ -973,7 +981,7 @@ def xopen(file: str, mode="r", *args, download_config: Optional[DownloadConfig] 
                 mode,
                 storage_options=kwargs,
             )
-            file_obj = fs.open(paths[0], mode)
+            file_obj = fs.open(paths[0], mode, **text_kwargs)
             if hasattr(fs, "of") and hasattr(fs.of, "__exit__"):
                 file_obj._fs = fs  # keep a reference or the fs might close the file on gc
             break
@@ -1015,17 +1023,17 @@ def xlistdir(path: str, download_config: Optional[DownloadConfig] = None) -> lis
         `list` of `str`
     """
     main_hop, *rest_hops = _as_str(path).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return os.listdir(path)
     else:
         # globbing inside a zip in a private repo requires authentication
         path, storage_options = _prepare_path_and_storage_options(path, download_config=download_config)
         main_hop, *rest_hops = path.split("::")
-        fs, *_ = url_to_fs(path, **storage_options)
-        inner_path = main_hop.split("://")[-1]
-        if inner_path.strip("/") and not fs.isdir(inner_path):
+        fs, urlpath = url_to_fs(path, **storage_options)
+        inner_path = main_hop.split("://", 1)[-1]
+        if inner_path.strip("/") and not fs.isdir(urlpath):
             raise FileNotFoundError(f"Directory doesn't exist: {path}")
-        paths = fs.listdir(inner_path, detail=False)
+        paths = fs.listdir(urlpath, detail=False)
         return [os.path.basename(path.rstrip("/")) for path in paths]
 
 
@@ -1042,15 +1050,14 @@ def xglob(urlpath, *, recursive=False, download_config: Optional[DownloadConfig]
         `list` of `str`
     """
     main_hop, *rest_hops = _as_str(urlpath).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         return glob.glob(main_hop, recursive=recursive)
     else:
         # globbing inside a zip in a private repo requires authentication
         urlpath, storage_options = _prepare_path_and_storage_options(urlpath, download_config=download_config)
         main_hop, *rest_hops = urlpath.split("::")
-        fs, *_ = url_to_fs(urlpath, **storage_options)
-        inner_path = main_hop.split("://")[1]
-        globbed_paths = fs.glob(inner_path)
+        fs, path = url_to_fs(urlpath, **storage_options)
+        globbed_paths = fs.glob(path)
         protocol = fs.protocol if isinstance(fs.protocol, str) else fs.protocol[-1]
         return ["::".join([f"{protocol}://{globbed_path}"] + rest_hops) for globbed_path in globbed_paths]
 
@@ -1068,15 +1075,15 @@ def xwalk(urlpath, download_config: Optional[DownloadConfig] = None, **kwargs):
         `tuple`: 3-tuple (dirpath, dirnames, filenames).
     """
     main_hop, *rest_hops = _as_str(urlpath).split("::")
-    if is_local_path(main_hop):
+    if not rest_hops and is_local_path(main_hop):
         yield from os.walk(main_hop, **kwargs)
     else:
         # walking inside a zip in a private repo requires authentication
         urlpath, storage_options = _prepare_path_and_storage_options(urlpath, download_config=download_config)
         main_hop, *rest_hops = urlpath.split("::")
-        fs, *_ = url_to_fs(urlpath, **storage_options)
-        inner_path = main_hop.split("://")[-1]
-        if inner_path.strip("/") and not fs.isdir(inner_path):
+        fs, path = url_to_fs(urlpath, **storage_options)
+        inner_path = main_hop.split("://", 1)[-1]
+        if inner_path.strip("/") and not fs.isdir(path):
             return []
         protocol = fs.protocol if isinstance(fs.protocol, str) else fs.protocol[-1]
         for dirpath, dirnames, filenames in fs.walk(inner_path, **kwargs):
@@ -1086,10 +1093,17 @@ def xwalk(urlpath, download_config: Optional[DownloadConfig] = None, **kwargs):
 class xPath(type(Path())):
     """Extension of `pathlib.Path` to support both local paths and remote URLs."""
 
+    def __init__(self, *args, download_config: Optional[DownloadConfig] = None):
+        # `pathlib` >= 3.12 parses the path in `__init__`, while older versions parse it in `__new__`
+        # and inherit `object.__init__`, which rejects the path arguments
+        if Path.__init__ is not object.__init__:
+            super().__init__(*args)
+        self.download_config = download_config
+
     def __str__(self):
         path_str = super().__str__()
         main_hop, *rest_hops = path_str.split("::")
-        if is_local_path(main_hop):
+        if not rest_hops and is_local_path(main_hop):
             return main_hop
         path_as_posix = path_str.replace("\\", "/")
         path_as_posix = SINGLE_SLASH_AFTER_PROTOCOL_PATTERN.sub("://", path_as_posix)
@@ -1141,7 +1155,7 @@ class xPath(type(Path())):
         """
         posix_path = self.as_posix()
         main_hop, *rest_hops = posix_path.split("::")
-        if is_local_path(main_hop):
+        if not rest_hops and is_local_path(main_hop):
             yield from Path(main_hop).glob(pattern)
         else:
             # globbing inside a zip in a private repo requires authentication
@@ -1152,10 +1166,12 @@ class xPath(type(Path())):
                 posix_path = "::".join([main_hop, urlpath, *rest_hops[1:]])
             else:
                 storage_options = None
-            fs, *_ = url_to_fs(xjoin(posix_path, pattern), **(storage_options or {}))
-            globbed_paths = fs.glob(xjoin(main_hop, pattern))
+            fs, path = url_to_fs(xjoin(posix_path, pattern), **(storage_options or {}))
+            globbed_paths = fs.glob(path)
             for globbed_path in globbed_paths:
-                yield type(self)("::".join([f"{fs.protocol}://{globbed_path}"] + rest_hops))
+                yield type(self)(
+                    "::".join([f"{fs.protocol}://{globbed_path}"] + rest_hops), download_config=self.download_config
+                )
 
     def rglob(self, pattern, **kwargs):
         """Rglob function for argument of type :obj:`~pathlib.Path` that supports both local paths end remote URLs.
@@ -1175,7 +1191,7 @@ class xPath(type(Path())):
         Returns:
             [`xPath`]
         """
-        return type(self)(xdirname(self.as_posix()))
+        return type(self)(xdirname(self.as_posix()), download_config=self.download_config)
 
     @property
     def name(self) -> str:
@@ -1214,7 +1230,7 @@ class xPath(type(Path())):
         Returns:
             `io.FileIO`: File-like object.
         """
-        return xopen(str(self), *args, **kwargs)
+        return xopen(str(self), *args, download_config=self.download_config, **kwargs)
 
     def joinpath(self, *p: tuple[str, ...]) -> "xPath":
         """Extend :func:`xjoin` to support argument of type :obj:`~pathlib.Path`.
@@ -1225,16 +1241,26 @@ class xPath(type(Path())):
         Returns:
             [`xPath`]
         """
-        return type(self)(xjoin(self.as_posix(), *p))
+        return type(self)(xjoin(self.as_posix(), *p), download_config=self.download_config)
 
     def __truediv__(self, p: str) -> "xPath":
         return self.joinpath(p)
 
     def with_suffix(self, suffix):
         main_hop, *rest_hops = str(self).split("::")
-        if is_local_path(main_hop):
-            return type(self)(str(super().with_suffix(suffix)))
-        return type(self)("::".join([type(self)(PurePosixPath(main_hop).with_suffix(suffix)).as_posix()] + rest_hops))
+        if not rest_hops and is_local_path(main_hop):
+            return type(self)(str(super().with_suffix(suffix)), download_config=self.download_config)
+        return type(self)(
+            "::".join(
+                [
+                    type(self)(
+                        PurePosixPath(main_hop).with_suffix(suffix), download_config=self.download_config
+                    ).as_posix()
+                ]
+                + rest_hops
+            ),
+            download_config=self.download_config,
+        )
 
 
 def _as_str(path: Union[str, Path, xPath]):
@@ -1270,7 +1296,27 @@ def xpandas_read_csv(filepath_or_buffer, download_config: Optional[DownloadConfi
         filepath_or_buffer = str(filepath_or_buffer)
         if kwargs.get("compression", "infer") == "infer":
             kwargs["compression"] = _get_extraction_protocol(filepath_or_buffer, download_config=download_config)
-        return pd.read_csv(xopen(filepath_or_buffer, "rb", download_config=download_config), **kwargs)
+        f = xopen(filepath_or_buffer, "rb", download_config=download_config)
+        try:
+            out = pd.read_csv(f, **kwargs)
+        except BaseException:
+            f.close()
+            raise
+        if isinstance(out, pd.DataFrame):
+            f.close()
+            return out
+        # With iterator=True or chunksize, pandas closes its own wrapper when the reader is
+        # exhausted or closed, but never the buffer it was given, so close it there too
+        reader_close = out.close
+
+        def close():
+            try:
+                reader_close()
+            finally:
+                f.close()
+
+        out.close = close
+        return out
 
 
 def xpandas_read_excel(filepath_or_buffer, download_config: Optional[DownloadConfig] = None, **kwargs):

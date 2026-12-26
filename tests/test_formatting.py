@@ -1074,3 +1074,75 @@ def test_iterable_dataset_of_arrays_format_to_jax(any_arrays_dataset: IterableDa
 
     formatted = any_arrays_dataset.with_format("jax")
     assert all(isinstance(example["array"], jnp.ndarray) for example in formatted)
+
+
+@require_torch
+def test_torch_formatter_nested_python_lists_single_tensor_call(monkeypatch):
+    import torch
+
+    from datasets.formatting.torch_formatter import TorchFormatter
+
+    formatter = TorchFormatter()
+    image_list = [[[i + j + k for k in range(16)] for j in range(16)] for i in range(3)]
+
+    call_count = 0
+    orig_tensor = torch.tensor
+
+    def counting_tensor(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", counting_tensor)
+
+    result = formatter.recursive_tensorize({"image": image_list, "ids": [1, 2, 3, 4], "mask": [True, False]})
+    assert call_count == 3, f"Expected 1 torch.tensor call per field (3 total), got {call_count}"
+    assert result["image"].shape == (3, 16, 16)
+    assert result["image"].dtype == torch.int64
+    assert torch.equal(result["ids"], orig_tensor([1, 2, 3, 4], dtype=torch.int64))
+    assert torch.equal(result["mask"], orig_tensor([True, False], dtype=torch.bool))
+
+
+@require_torch
+def test_torch_formatter_nested_python_lists_edge_cases():
+    import torch
+
+    from datasets.formatting.torch_formatter import TorchFormatter
+
+    formatter = TorchFormatter()
+
+    # Mixed numeric types preserve per-element list fallback
+    mixed = formatter.recursive_tensorize({"a": [1, 2.5], "b": [True, 1]})
+    assert isinstance(mixed["a"], list) and len(mixed["a"]) == 2
+    assert mixed["a"][0].dtype == torch.int64 and mixed["a"][1].dtype == torch.float32
+    assert isinstance(mixed["b"], list) and len(mixed["b"]) == 2
+    assert mixed["b"][0].dtype == torch.bool and mixed["b"][1].dtype == torch.int64
+
+    # Ragged lists at outer and inner depths preserve per-sublist fallback
+    ragged = formatter.recursive_tensorize({"outer": [[1, 2], [3]], "inner": [[[1, 2]], [[3, 4, 5]]]})
+    assert isinstance(ragged["outer"], list) and [tuple(t.shape) for t in ragged["outer"]] == [(2,), (1,)]
+    assert isinstance(ragged["inner"], list) and [tuple(t.shape) for t in ragged["inner"]] == [(1, 2), (1, 3)]
+
+    # Empty lists, strings, and kwargs
+    empty_and_str = formatter.recursive_tensorize({"empty": [], "nested_empty": [[]], "strings": ["a", "b"]})
+    assert empty_and_str["empty"] == []
+    assert empty_and_str["nested_empty"] == [[]]
+    assert empty_and_str["strings"] == ["a", "b"]
+
+    f64 = TorchFormatter(dtype=torch.float64)
+    out = f64.recursive_tensorize({"x": [[1.0, 2.0], [3.0, 4.0]]})
+    assert out["x"].dtype == torch.float64 and out["x"].shape == (2, 2)
+
+
+@require_torch
+def test_iterable_dataset_map_with_format_torch():
+    import torch
+
+    def gen():
+        for i in range(4):
+            yield {"values": [i, i + 1, i + 2], "drop_me": i}
+
+    ds = IterableDataset.from_generator(gen).map(lambda x: {"values": x["values"]}, remove_columns=["drop_me"])
+    formatted = list(ds.with_format("torch"))
+    assert len(formatted) == 4
+    assert all(isinstance(row["values"], torch.Tensor) and row["values"].shape == (3,) for row in formatted)
