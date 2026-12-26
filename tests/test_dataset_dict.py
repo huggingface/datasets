@@ -1,5 +1,6 @@
 import os
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -634,6 +635,24 @@ class DatasetDictTest(TestCase):
             self.assertEqual(len(dsets["test"]), 30)
             self.assertListEqual(dsets["test"].column_names, ["filename"])
             del dsets
+
+    def test_save_load_from_disk_with_pathlib_path(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "dataset_dict"
+            dsets = self._create_dummy_dataset_dict()
+            dsets.save_to_disk(path)
+            del dsets
+            reloaded = DatasetDict.load_from_disk(path)
+            self.assertListEqual(sorted(reloaded), ["test", "train"])
+            self.assertEqual(len(reloaded["train"]), 30)
+            self.assertListEqual(reloaded["train"].column_names, ["filename"])
+            del reloaded
+
+            reloaded = load_from_disk(path)
+            self.assertListEqual(sorted(reloaded), ["test", "train"])
+            self.assertEqual(len(reloaded["test"]), 30)
+            self.assertListEqual(reloaded["test"].column_names, ["filename"])
+            del reloaded
 
     def test_align_labels_with_mapping(self):
         train_features = Features(
