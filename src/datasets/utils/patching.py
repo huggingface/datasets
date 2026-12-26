@@ -94,7 +94,7 @@ class patch_submodule:
                     self.original[attr] = getattr(self.obj, attr)
                     setattr(self.obj, attr, self.new)
         elif target_attr in globals()["__builtins__"]:  # if it'a s builtin like "open"
-            self.original[target_attr] = globals()["__builtins__"][target_attr]
+            self.original[target_attr] = getattr(self.obj, target_attr, globals()["__builtins__"][target_attr])
             setattr(self.obj, target_attr, self.new)
         else:
             raise RuntimeError(f"Tried to patch attribute {target_attr} instead of a submodule.")
