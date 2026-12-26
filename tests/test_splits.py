@@ -41,3 +41,12 @@ def test_split_dict_asdict_has_dataset_name(split_info):
 def test_named_split_inequality():
     # Used while building the docs, when set as a default parameter value in a function signature
     assert Split.TRAIN != inspect.Parameter.empty
+
+
+def test_split_dict_from_split_dict_accepts_split_info_objects():
+    # from_split_dict documents a list of split infos, but used to call .get() on the
+    # first element, which fails when it is a SplitInfo object instead of a dict.
+    split_infos = [SplitInfo(name="train", num_examples=3, dataset_name="my_dataset")]
+    split_dict = SplitDict.from_split_dict(split_infos)
+    assert split_dict.dataset_name == "my_dataset"
+    assert split_dict["train"].num_examples == 3
