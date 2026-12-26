@@ -3586,6 +3586,23 @@ def test_iterable_dataset_cast_column():
     assert list(casted_dataset) == [casted_features.encode_example(ex) for _, ex in ex_iterable]
 
 
+def test_iterable_dataset_cast_column_after_filter():
+    from datasets import ClassLabel
+
+    def gen():
+        yield 0, {"text": "bad", "label": "neg"}
+        yield 1, {"text": "good", "label": "pos"}
+        yield 2, {"text": "ok", "label": "pos"}
+
+    ex_iterable = ExamplesIterable(gen, {})
+    features = Features({"text": Value("string"), "label": Value("string")})
+    dataset = IterableDataset(ex_iterable, info=DatasetInfo(features=features))
+    label_feature = ClassLabel(names=["neg", "pos"])
+    casted = dataset.filter(lambda x: len(x["text"]) > 2).cast_column("label", label_feature)
+    assert casted.features["label"] == label_feature
+    assert [ex["label"] for ex in casted] == [0, 1]
+
+
 def test_iterable_dataset_cast():
     ex_iterable = ExamplesIterable(generate_examples_fn, {"label": 10})
     features = Features({"id": Value("int64"), "label": Value("int64")})

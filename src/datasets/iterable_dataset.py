@@ -2685,7 +2685,10 @@ class FormattedExamplesIterable(_BaseExamplesIterable):
             )
             for key, example in self.ex_iterable:
                 # don't apply feature types if already applied by ex_iterable (e.g. in case of chained with_format)
-                if self.features and not self.ex_iterable.is_typed:
+                if self.features and (
+                    not self.ex_iterable.is_typed
+                    or self.features != self.ex_iterable.features
+                ):
                     example = _apply_feature_types_on_example(
                         example, self.features, token_per_repo_id=self.token_per_repo_id
                     )
