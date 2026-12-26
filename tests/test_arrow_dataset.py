@@ -77,6 +77,25 @@ from .utils import (
 )
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_select_numpy_indices(dtype):
+    dataset = Dataset.from_dict({"id": np.arange(131074)})
+    indices = np.arange(1, 131074, dtype=dtype)
+    selected = dataset.select(indices)
+    assert selected._indices is None
+    assert selected[0]["id"] == 1
+    assert selected[-1]["id"] == 131073
+
+    # Both endpoints still match a slice, but the steps between blocks do not.
+    indices[65536:131072] -= 1
+    selected = dataset.select(indices)
+    npt.assert_array_equal(selected["id"][:], indices)
+    reverse = np.arange(255, -1, -1, dtype=dtype)
+    npt.assert_array_equal(selected.select(reverse)["id"][:], indices[reverse])
+    with pytest.raises(IndexError):
+        dataset.select(np.arange(131075, dtype=dtype))
+
+
 def test_from_dict_array2d_numpy_roundtrip(tmp_path):
     data = np.arange(128 * 64 * 64, dtype="float32").reshape(128, 64, 64)
     features = Features({"a": Array2D(shape=(64, 64), dtype="float32")})
