@@ -26,7 +26,7 @@ import types
 import warnings
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import fields, is_dataclass
 from operator import methodcaller
 from queue import Empty, Queue
@@ -240,7 +240,7 @@ def temporary_assignment(obj, attr, value):
         yield
     finally:
         if original is missing:
-            delattr(obj, attr)
+            with suppress(AttributeError): delattr(obj, attr)
         else:
             setattr(obj, attr, original)
 
