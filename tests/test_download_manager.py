@@ -70,6 +70,17 @@ def test_download_manager_download(urls_type, tmp_path, tmpfs):
         assert metadata_content == {"url": URL, "etag": None}
 
 
+def test_download_manager_preserves_origins_for_equal_download_paths(tmp_path):
+    path = tmp_path / "input.csv"
+    path.write_text('"value"\n1\n', encoding="utf-8")
+
+    downloaded_paths = DownloadManager().download([path.as_uri(), str(path)])
+
+    assert downloaded_paths[0] == downloaded_paths[1]
+    assert downloaded_paths[0].get_origin() == path.as_uri()
+    assert downloaded_paths[1].get_origin() == str(path)
+
+
 @pytest.mark.parametrize("paths_type", [str, list, dict])
 @pytest.mark.parametrize("extract_on_the_fly", [False, True])
 def test_download_manager_extract(paths_type, xz_file, text_file, extract_on_the_fly):
