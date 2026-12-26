@@ -276,7 +276,7 @@ def get_dataset_config_info(
         **config_kwargs,
     )
     info = builder.info
-    if info.splits is None:
+    if not info.splits:
         download_config = download_config.copy() if download_config else DownloadConfig()
         if token is not None:
             download_config.token = token
