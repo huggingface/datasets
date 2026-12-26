@@ -682,6 +682,26 @@ def test_get_data_files_patterns(base_path, data_file_per_split):
         assert matched == expected
 
 
+def test_get_data_files_patterns_with_sharded_and_unsharded_splits():
+    data_file_per_split = {
+        "train": ["data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"],
+        "validation": ["data/validation.parquet"],
+        "test": ["data/test/split.parquet"],
+    }
+    file_paths = sum(data_file_per_split.values(), [])
+    DummyTestFS = mock_fs(file_paths)
+    fs = DummyTestFS()
+
+    def resolver(pattern):
+        return [file_path.lstrip("/") for file_path in fs.glob(pattern) if fs.isfile(file_path)]
+
+    patterns_per_split = _get_data_files_patterns(resolver)
+    assert list(patterns_per_split) == list(data_file_per_split)
+    for split, patterns in patterns_per_split.items():
+        matched = [file_path for pattern in patterns for file_path in resolver(pattern)]
+        assert matched == data_file_per_split[split]
+
+
 def test_get_data_patterns_from_directory_with_the_word_data_twice(tmp_path):
     repo_dir = tmp_path / "directory-name-ending-with-the-word-data"  # parent directory contains the word "data/"
     data_dir = repo_dir / "data"
