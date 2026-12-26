@@ -61,10 +61,12 @@ def filename_prefix_for_split(name, split):
 
 def filepattern_for_dataset_split(dataset_name, split, data_dir, filetype_suffix=None):
     prefix = filename_prefix_for_split(dataset_name, split)
-    if filetype_suffix:
-        prefix += f".{filetype_suffix}"
     filepath = os.path.join(data_dir, prefix)
-    return f"{filepath}*"
+    if filetype_suffix:
+        filepath = f"{filepath}[-.]*{filetype_suffix}*"
+    else:
+        filepath = f"{filepath}*"
+    return filepath
 
 
 def filenames_for_dataset_split(path, dataset_name, split, filetype_suffix=None, shard_lengths=None):
