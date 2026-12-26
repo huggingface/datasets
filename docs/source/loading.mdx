@@ -448,6 +448,21 @@ You can also load only specific columns:
 
 FASTA files with various extensions are supported: `.fa`, `.fasta`, `.fna` (nucleic acid), `.ffn` (nucleotide of gene regions), `.faa` (amino acid), and `.frn` (non-coding RNA). Compressed files (gzip, bzip2, xz) are automatically detected and decompressed.
 
+### BIDS
+
+Install `datasets[bids]` to load [BIDS](https://bids-specification.readthedocs.io/) datasets, with one row per recording: a [`Biosignal`] read by MNE-BIDS or a [`Nifti`] image, the BIDS entities, and a `metadata` column with the `participants.tsv` row. Datasets with recordings under `sub-*` and a `dataset_description.json` with a `BIDSVersion` are detected automatically; load other trees with `load_dataset("bids", data_dir="path/to/bids")`.
+
+`filters` takes the keyword arguments of [`mne_bids.find_matching_paths`](https://mne.tools/mne-bids/stable/generated/mne_bids.find_matching_paths.html):
+
+```py
+>>> from datasets import load_dataset
+>>> ds = load_dataset("EEGDash/nm000290", filters={"subjects": "P01"}, split="train", streaming=True)
+>>> for row in ds.take(3):
+...     print(row["task"], row["biosignal"].info["sfreq"])
+```
+
+Cast the column with `ds.cast_column("biosignal", Biosignal(decode=False))` to read the rows without downloading the recordings.
+
 ## Remote files
 
 If you have remote files likely stored as a `csv`, `json`, `txt`, `parquet` or any supported format, the [`load_dataset`] function can load load them if you specify their remote paths:

@@ -51,6 +51,7 @@ from .data_files import (
     DataFilesList,
     DataFilesPatternsDict,
     EmptyDatasetError,
+    _split_bids_path,
     get_data_patterns,
     sanitize_patterns,
 )
@@ -74,6 +75,7 @@ from .packaged_modules import (
     _MODULE_TO_METADATA_FILE_NAMES,
     _PACKAGED_DATASETS_MODULES,
 )
+from .packaged_modules.bids import bids
 from .splits import Split
 from .utils import _dataset_viewer
 from .utils.file_utils import (
@@ -222,6 +224,12 @@ def infer_module_for_data_files_list(
         for suffix in xbasename(filepath).split(".")[1:]
     )
     if extensions_counter:
+        # BIDS: recordings in sub-* folders and a dataset_description.json, recognized from their names alone
+        recording_exts = tuple(e.lower() for e in (*_MODULE_TO_EXTENSIONS["bids"], *bids.EXTENSIONS, ".nii.gz"))
+        if any(xbasename(f) == "dataset_description.json" for f in data_files_list) and any(
+            _split_bids_path(f) and f.lower().endswith(recording_exts) for f in data_files_list
+        ):
+            return "bids", {}
 
         def sort_key(ext_count: tuple[tuple[str, bool], int]) -> tuple[int, bool]:
             """Sort by count and set ".parquet" as the favorite in case of a draw, and ignore metadata files"""
@@ -627,9 +635,6 @@ class HubDatasetModuleFactory(_DatasetModuleFactory):
                 exported_dataset_infos = None
         else:
             exported_dataset_infos = None
-        if exported_dataset_infos:
-            exported_dataset_infos.update(dataset_infos)
-            dataset_infos = exported_dataset_infos
         # we need a set of data files to find which dataset builder to use
         # because we need to infer module name by files extensions
         if self.data_files is not None:
@@ -649,6 +654,10 @@ class HubDatasetModuleFactory(_DatasetModuleFactory):
             path=self.name,
             download_config=self.download_config,
         )
+        # Viewer exports do not describe BIDS recording schemas or entity filters.
+        if exported_dataset_infos and module_name != "bids":
+            exported_dataset_infos.update(dataset_infos)
+            dataset_infos = exported_dataset_infos
         data_files = data_files.filter(
             extensions=_MODULE_TO_EXTENSIONS[module_name] + _MODULE_TO_METADATA_EXTENSIONS[module_name],
             file_names=_MODULE_TO_METADATA_FILE_NAMES[module_name],
