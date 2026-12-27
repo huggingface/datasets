@@ -779,11 +779,30 @@ class SharedBlockCacheFileSystem(AbstractFileSystem):
                 self._ls_cache.clear()
                 self._fetchers.clear()
             else:
-                self._info_cache.pop(path, None)
-                for signature in [s for s in self._fetchers if s[0] == path]:
+                normalized = path.rstrip("/")
+                prefix = f"{normalized}/"
+                for cached in [
+                    p
+                    for p in self._info_cache
+                    if p == normalized or p.startswith(prefix)
+                ]:
+                    del self._info_cache[cached]
+                for signature in [
+                    s
+                    for s in self._fetchers
+                    if s[0] == normalized or s[0].startswith(prefix)
+                ]:
                     del self._fetchers[signature]
-                for cached in [p for p in self._ls_cache if p == path or p.startswith(path + "/")]:
+                for cached in [
+                    p
+                    for p in self._ls_cache
+                    if p == normalized or p.startswith(prefix)
+                ]:
                     del self._ls_cache[cached]
+                if "/" in normalized:
+                    parent = normalized.rsplit("/", 1)[0]
+                    if parent:
+                        self._ls_cache.pop(parent, None)
         self.target.invalidate_cache(path)
 
     def _file_key(self, path: str) -> str:
