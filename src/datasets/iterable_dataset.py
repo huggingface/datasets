@@ -4425,7 +4425,11 @@ class IterableDataset(DatasetInfoMixin):
         Returns:
             `IterableDataset`
         """
-        return self.map(partial(add_column_fn, name=name, column=column), with_indices=True)
+        features = None
+        if self._info.features is not None:
+            new_features = Features.from_arrow_schema(pa.table({name: column}).schema)
+            features = Features({**self._info.features, **new_features})
+        return self.map(partial(add_column_fn, name=name, column=column), with_indices=True, features=features)
 
     def rename_column(self, original_column_name: str, new_column_name: str) -> "IterableDataset":
         """
