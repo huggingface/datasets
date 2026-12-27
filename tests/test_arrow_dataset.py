@@ -4235,6 +4235,17 @@ def test_dataset_add_item(item, in_memory, dataset_dict, arrow_path, transform):
         assert dataset_indices == dataset_to_test_indices + [len(dataset_to_test._data)]
 
 
+def test_dataset_add_item_preserves_json_message_keys():
+    features = Features({"messages": List(Json())})
+    dataset = Dataset.from_dict({"messages": [[{"role": "user", "content": "Hello"}]]}, features=features)
+    item = {"messages": [{"role": "user", "content": "Weather?"}, {"role": "assistant", "tool_calls": []}]}
+
+    result = dataset.add_item(item)
+
+    assert result.features == features
+    assert result[-1] == item
+
+
 def test_dataset_add_item_new_columns():
     dataset = Dataset.from_dict({"col_1": [0, 1, 2]}, features=Features({"col_1": Value("uint8")}))
     dataset = dataset.add_item({"col_1": 3, "col_2": "a"})

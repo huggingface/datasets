@@ -6723,6 +6723,12 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         {'label': 0, 'text': 'this movie is the absolute worst thing I have ever seen'}
         ```
         """
+        from .utils.json import get_json_field_paths_from_feature, json_encode_field
+
+        # Encode JSON before Arrow infers a shared struct and fills absent keys with nulls.
+        for path in get_json_field_paths_from_feature(self.features):
+            if path[0] in item:
+                item = json_encode_field(item, path)
         item_table = InMemoryTable.from_pydict({k: [v] for k, v in item.items()})
         # We don't call _check_if_features_can_be_aligned here so this cast is "unsafe"
         dset_features, item_features = _align_features(
