@@ -4417,7 +4417,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 If `None`, the new fingerprint is computed using a hash of the previous fingerprint, and the transform arguments
         """
 
-        return self.map(
+        ds_format = self.format
+        res = self.with_format(None).map(
             batched=True,  # for speed
             keep_in_memory=keep_in_memory,
             cache_file_name=cache_file_name,
@@ -4428,6 +4429,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             desc="Flattening the indices",
             num_proc=num_proc,
         )
+        return res.with_format(**ds_format) if ds_format.get("type") is not None else res
 
     def _new_dataset_with_indices(
         self,
