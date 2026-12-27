@@ -1134,7 +1134,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         ... ]
         >>> ds = Dataset.from_dict({"messages": [messages]}, on_mixed_types="use_json")
         >>> ds.features
-        {'messages': List({'role': Value('string'), 'content': Value('string'), 'tool_calls': List(Json()), 'name': Value('string')})}
+        {'messages': List(Json())}
         >>> ds[0]["messages"][1]["tool_calls"][0]["function"]["arguments"]
         {"room": "living room", "state": "on"}
         ```
@@ -1299,7 +1299,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         ... ]
         >>> ds = Dataset.from_list([{"messages": messages}], on_mixed_types="use_json")
         >>> ds.features
-        {'messages': List({'role': Value('string'), 'content': Value('string'), 'tool_calls': List(Json()), 'name': Value('string')})}
+        {'messages': List(Json())}
         >>> ds[0]["messages"][1]["tool_calls"][0]["function"]["arguments"]
         {"room": "living room", "state": "on"}
         ```
