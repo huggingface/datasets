@@ -157,12 +157,16 @@ class Csv(datasets.ArrowBasedBuilder):
         base_data_files = dl_manager.download(self.config.data_files)
         extracted_data_files = dl_manager.extract(base_data_files)
         splits = []
+        string_dtypes = None
         for split_name, extracted_files in extracted_data_files.items():
             files_iterables = [dl_manager.iter_files(extracted_file) for extracted_file in extracted_files]
-            # Streaming and multiprocessing can call _generate_tables separately for each file.
-            # Infer string columns once per split before distributing the files to workers.
-            string_dtypes = None
-            if self.config.features is None and len(files_iterables) > 1:
+            # Splits share a schema. Preserve string columns from the first nonempty
+            # chunk before pandas can parse IDs in another split or shard as numbers.
+            if (
+                self.config.features is None
+                and string_dtypes is None
+                and (len(extracted_data_files) > 1 or len(files_iterables) > 1)
+            ):
                 for file in chain.from_iterable(files_iterables):
                     string_dtypes = self._first_chunk_string_dtypes(file)
                     if string_dtypes is not None:
@@ -196,7 +200,12 @@ class Csv(datasets.ArrowBasedBuilder):
     def _first_chunk_string_dtypes(self, file):
         # pandas infers the dtypes of each chunk separately, so a string column of the first chunk like "A12", "007"
         # could be parsed as numbers in a later chunk, losing "007" -> 7 before the cast to the first chunk's schema
-        with pd.read_csv(file, iterator=True, **self.config.pd_read_csv_kwargs) as csv_file_reader:
+        kwargs = self.config.pd_read_csv_kwargs
+        if self.config.converters:
+            # A converter may be stateful. Let pandas resolve both names and
+            # positions but keep these columns out of string inference.
+            kwargs["converters"] = dict.fromkeys(self.config.converters, lambda _: 0)
+        with pd.read_csv(file, iterator=True, **kwargs) as csv_file_reader:
             first_chunk = next(csv_file_reader, None)
         if first_chunk is None or first_chunk.empty:
             return None

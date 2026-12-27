@@ -212,3 +212,29 @@ def test_csv_keeps_string_column_across_files(tmp_path, streaming, num_proc):
         "csv", data_files=[str(first), str(second)], split="train", streaming=streaming, num_proc=num_proc
     )
     assert list(dataset["zip"]) == ["A1", "02139", "02139"]
+
+
+@pytest.mark.parametrize("column", ["city", 1])
+def test_csv_does_not_call_converters_during_inference(tmp_path, column):
+    filename = tmp_path / "cities.csv"
+    filename.write_text("zip,city\nA1,Boston\n02139,Cambridge\n02138,Cambridge\n")
+    calls = []
+
+    def convert(value):
+        calls.append(value)
+        return len(calls)
+
+    csv = Csv(chunksize=2, converters={column: convert})
+    tables = csv._generate_tables(base_files=[str(filename)], files_iterables=[[str(filename)]])
+    result = pa.concat_tables([table for _, table in tables])
+    assert calls == ["Boston", "Cambridge", "Cambridge"]
+    assert result.to_pydict() == {"zip": ["A1", "02139", "02138"], "city": [1, 2, 3]}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_csv_keeps_string_column_across_splits(tmp_path, streaming):
+    train, validation = tmp_path / "train.csv", tmp_path / "validation.csv"
+    train.write_text("zip,count\nA1,1\n02138,2\n")
+    validation.write_text("zip,count\n02139,3\n")
+    dataset = load_dataset("csv", data_files={"train": str(train), "validation": str(validation)}, streaming=streaming)
+    assert list(dataset["validation"]) == [{"zip": "02139", "count": 3}]
