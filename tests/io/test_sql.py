@@ -79,6 +79,18 @@ def test_dataset_to_sql(sqlite_path, tmp_path, set_sqlalchemy_silence_uber_warni
         assert row1 == row2
 
 
+def test_dataset_to_sql_counts_only_inserted_rows():
+    dataset = Dataset.from_dict({"id": [1, 2, 3]})
+    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+        con.execute("CREATE TABLE records (id INTEGER UNIQUE ON CONFLICT IGNORE)")
+        con.executemany("INSERT INTO records VALUES (?)", [(1,), (2,)])
+
+        written = dataset.to_sql("records", con, if_exists="append", batch_size=2)
+
+        assert written == 1
+        assert con.execute("SELECT id FROM records ORDER BY id").fetchall() == [(1,), (2,), (3,)]
+
+
 @require_sqlalchemy
 def test_dataset_to_sql_multiproc(sqlite_path, tmp_path, set_sqlalchemy_silence_uber_warning):
     cache_dir = tmp_path / "cache"
