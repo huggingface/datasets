@@ -205,6 +205,12 @@ def load_json_lines(buffer):
 
 
 class TestJsonDatasetWriter:
+    def test_dataset_to_json_append(self, tmp_path):
+        path = tmp_path / "data.jsonl"
+        Dataset.from_dict({"id": [1]}).to_json(path)
+        Dataset.from_dict({"id": [2, 3]}).to_json(path, mode="a", batch_size=1)
+        assert [json.loads(line) for line in path.read_text().splitlines()] == [{"id": 1}, {"id": 2}, {"id": 3}]
+
     @pytest.mark.parametrize("num_proc", [None, 2])
     @pytest.mark.parametrize("orient", ["records", "split", "index", "columns", "values", "table"])
     def test_dataset_to_json_empty(self, num_proc, orient):

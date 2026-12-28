@@ -111,8 +111,13 @@ class JsonDatasetWriter:
             )
 
         if isinstance(self.path_or_buf, (str, bytes, os.PathLike)):
+            mode = self.to_json_kwargs.pop("mode", "w")
+            if mode not in ("w", "a"):
+                raise ValueError("mode must be 'w' or 'a'")
+            if mode == "a" and not (lines and orient == "records"):
+                raise ValueError("Appending is only supported with lines=True and orient='records'")
             with fsspec.open(
-                self.path_or_buf, "wb", compression=compression, **(self.storage_options or {})
+                self.path_or_buf, f"{mode}b", compression=compression, **(self.storage_options or {})
             ) as buffer:
                 written = self._write(file_obj=buffer, orient=orient, lines=lines, **self.to_json_kwargs)
         else:
