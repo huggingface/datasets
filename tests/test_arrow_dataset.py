@@ -3830,6 +3830,14 @@ def test_cast_with_sliced_list():
     assert casted_dataset.features == new_features
 
 
+@pytest.mark.parametrize("decode", [True, False])
+def test_unique_json_column(decode):
+    evidence = [{}, {"42": [1]}, {}, None, None]
+    dataset = Dataset.from_dict({"evidence": evidence}, features=Features({"evidence": Json(decode=decode)}))
+
+    assert dataset.unique("evidence") == [dataset[i]["evidence"] for i in (0, 1, 3)]
+
+
 @pytest.mark.parametrize("include_nulls", [False, True])
 def test_class_encode_column_with_none(include_nulls):
     dataset = Dataset.from_dict({"col_1": ["a", "b", "c", None, "d", None]})
