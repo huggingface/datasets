@@ -102,6 +102,8 @@ class TFFormatter(TensorFormatter[Mapping, "tf.Tensor", Mapping]):
             if data_struct.dtype == object:  # tf tensors cannot be instantied from an array of objects
                 return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         elif isinstance(data_struct, (list, tuple)):
+            if self._get_uniform_primitive_spec(data_struct) is not None:
+                return self._tensorize(data_struct)
             return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         return self._tensorize(data_struct)
 
