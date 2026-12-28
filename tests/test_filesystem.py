@@ -403,6 +403,40 @@ def test_stale_key_change_invalidates_cache(backend):
     assert backend.requests == 3
 
 
+def test_invalidate_cache_evicts_ancestors_and_descendants():
+    class NestedFS(SlowFS):
+        def ls(self, path, detail=True, **kwargs):
+            path = self._strip_protocol(path).rstrip("/")
+            entries = [
+                {"name": p, "size": len(d), "type": "file"}
+                for p, d in sorted(self.data.items())
+                if p.startswith(path + "/")
+            ]
+            return entries if detail else [e["name"] for e in entries]
+
+    backend = NestedFS(latency=0, skip_instance_cache=True)
+    backend.write("/a/b/file.txt", b"hello")
+    cfs = make_cache(backend, meta_ttl=3600)
+    assert cfs.info("/a/b/file.txt")["size"] == 5
+    assert cfs.ls("/a/b")[0]["size"] == 5
+    with cfs.open("/a/b/file.txt") as f:
+        assert f.read() == b"hello"
+
+    # invalidating a file also evicts its parent directory listing
+    backend.write("/a/b/file.txt", b"hello world!")
+    cfs.invalidate_cache("/a/b/file.txt")
+    assert cfs.ls("/a/b")[0]["size"] == 12
+
+    # invalidating a prefix evicts descendant metadata and fetchers
+    assert cfs.info("/a/b/file.txt")["size"] == 12
+    with cfs.open("/a/b/file.txt") as f:
+        assert f.read() == b"hello world!"
+    backend.write("/a/b/file.txt", b"hello, longer world!")
+    cfs.invalidate_cache("/a")
+    assert cfs.info("/a/b/file.txt")["size"] == 20
+    assert not [s for s in cfs._fetchers if s[0].startswith("/a/")]
+
+
 def test_backend_request_count_is_the_point(backend):
     """Simulate the workload: N samples, each reading a few KB of the same file.
 
