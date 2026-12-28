@@ -99,7 +99,21 @@ To avoid this, you must explicitly use the [`Array`] feature type and specify th
 {'label': array([0, 0, 1])}
 ```
 
-String and binary objects are unchanged, since NumPy only supports numbers.
+A batch of strings or bytes can become a NumPy array of Unicode strings or fixed-width byte strings. When you read a single element from a fixed-width byte string array, NumPy strips trailing null bytes.
+
+If you need the original bytes, use `columns` to format only the numeric columns and set `output_all_columns=True` to keep the remaining columns as Python objects.
+
+```py
+>>> from datasets import Dataset
+>>> ds = Dataset.from_dict({"payload": [b"A\x00", b"B"], "label": [0, 1]})
+>>> ds.with_format("numpy")[:]["payload"].tolist()
+[b'A', b'B']
+>>> ds = ds.with_format("numpy", columns=["label"], output_all_columns=True)
+>>> ds[:]["payload"]
+[b'A\x00', b'B']
+>>> ds[:]["label"]
+array([0, 1])
+```
 
 The [`Image`] and [`Audio`] feature types are also supported.
 
