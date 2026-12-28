@@ -92,6 +92,21 @@ def test_text_sample_by(sample_by, text_file):
     assert generated_content == expected_content
 
 
+@pytest.mark.parametrize("chunksize", [1, 2, 10])
+def test_text_paragraph_trailing_newlines(tmp_path, chunksize):
+    # a trailing blank separator must not add a newline-only paragraph,
+    # while a tail containing other whitespace is kept as-is
+    path = tmp_path / "text.txt"
+    path.write_bytes(b"alpha\n\n\n")
+    text = Text(sample_by="paragraph", encoding="utf-8", chunksize=chunksize)
+    generator = text._generate_tables(base_files=[str(path)], files_iterables=[[str(path)]])
+    assert pa.concat_tables([table for _, table in generator]).to_pydict()["text"] == ["alpha"]
+
+    path.write_bytes(b"alpha\n\n \n")
+    generator = text._generate_tables(base_files=[str(path)], files_iterables=[[str(path)]])
+    assert pa.concat_tables([table for _, table in generator]).to_pydict()["text"] == ["alpha", " \n"]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     "encoding, encoding_errors, expected",
