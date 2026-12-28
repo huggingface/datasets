@@ -2811,10 +2811,10 @@ class BaseDatasetTest(TestCase):
             # File path argument
             with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
                 file_path = os.path.join(tmp_dir, "test_path.parquet")
-                dset.to_parquet(path_or_buf=file_path)
+                bytes_written = dset.to_parquet(path_or_buf=file_path)
 
                 self.assertTrue(os.path.isfile(file_path))
-                # self.assertEqual(bytes_written, os.path.getsize(file_path))  # because of compression, the number of bytes doesn't match
+                self.assertEqual(bytes_written, os.path.getsize(file_path))
                 parquet_dset = pd.read_parquet(file_path)
 
                 self.assertEqual(parquet_dset.shape, dset.shape)
@@ -2824,10 +2824,10 @@ class BaseDatasetTest(TestCase):
             with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
                 file_path = os.path.join(tmp_dir, "test_buffer.parquet")
                 with open(file_path, "wb+") as buffer:
-                    dset.to_parquet(path_or_buf=buffer)
+                    bytes_written = dset.to_parquet(path_or_buf=buffer)
 
                 self.assertTrue(os.path.isfile(file_path))
-                # self.assertEqual(bytes_written, os.path.getsize(file_path))  # because of compression, the number of bytes doesn't match
+                self.assertEqual(bytes_written, os.path.getsize(file_path))
                 parquet_dset = pd.read_parquet(file_path)
 
                 self.assertEqual(parquet_dset.shape, dset.shape)
@@ -2837,10 +2837,10 @@ class BaseDatasetTest(TestCase):
             with self._create_dummy_dataset(in_memory, tmp_dir, multiple_columns=True) as dset:
                 dset = dset.select(range(0, len(dset), 2)).shuffle()
                 file_path = os.path.join(tmp_dir, "test_path.parquet")
-                dset.to_parquet(path_or_buf=file_path)
+                bytes_written = dset.to_parquet(path_or_buf=file_path)
 
                 self.assertTrue(os.path.isfile(file_path))
-                # self.assertEqual(bytes_written, os.path.getsize(file_path))  # because of compression, the number of bytes doesn't match
+                self.assertEqual(bytes_written, os.path.getsize(file_path))
                 parquet_dset = pd.read_parquet(file_path)
 
                 self.assertEqual(parquet_dset.shape, dset.shape)
@@ -2849,10 +2849,10 @@ class BaseDatasetTest(TestCase):
             # With array features
             with self._create_dummy_dataset(in_memory, tmp_dir, array_features=True) as dset:
                 file_path = os.path.join(tmp_dir, "test_path.parquet")
-                dset.to_parquet(path_or_buf=file_path)
+                bytes_written = dset.to_parquet(path_or_buf=file_path)
 
                 self.assertTrue(os.path.isfile(file_path))
-                # self.assertEqual(bytes_written, os.path.getsize(file_path))  # because of compression, the number of bytes doesn't match
+                self.assertEqual(bytes_written, os.path.getsize(file_path))
                 parquet_dset = pd.read_parquet(file_path)
 
                 self.assertEqual(parquet_dset.shape, dset.shape)
