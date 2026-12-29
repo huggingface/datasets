@@ -500,6 +500,8 @@ With `caching="sharedblockcache"`, the media files are read through a thread-saf
 >>> dataset = dataset.decode(num_threads=32, caching="sharedblockcache")
 ```
 
+For example, decoding rows that each read the frame at their own timestamp of a long video can then be several times faster, since the blocks the media decoder asks for (e.g. with range requests) are fetched only once and served from memory to the later examples.
+
 Local files are always read directly, without going through the cache.
 
 If you would like to access the path/bytes of the media files instead of decoded objects, you can disable decoding:
