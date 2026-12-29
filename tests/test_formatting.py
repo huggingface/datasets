@@ -1146,3 +1146,218 @@ def test_iterable_dataset_map_with_format_torch():
     formatted = list(ds.with_format("torch"))
     assert len(formatted) == 4
     assert all(isinstance(row["values"], torch.Tensor) and row["values"].shape == (3,) for row in formatted)
+
+
+def test_numpy_formatter_nested_lists_and_arrays_use_fast_paths(monkeypatch):
+    formatter = NumpyFormatter()
+    image_list = [[[i + j + k for k in range(16)] for j in range(16)] for i in range(3)]
+    ragged_int64 = np.empty(3, dtype=object)
+    ragged_int64[0] = np.array([1, 2], dtype=np.int64)
+    ragged_int64[1] = np.array([3, 4, 5], dtype=np.int64)
+    ragged_int64[2] = np.array([6], dtype=np.int64)
+    nullable_strings = np.array(["alpha", None, "gamma"], dtype=object)
+
+    asarray_calls = 0
+    issubdtype_calls = 0
+    original_asarray = np.asarray
+    original_issubdtype = np.issubdtype
+
+    def counting_asarray(*args, **kwargs):
+        nonlocal asarray_calls
+        asarray_calls += 1
+        return original_asarray(*args, **kwargs)
+
+    def counting_issubdtype(*args, **kwargs):
+        nonlocal issubdtype_calls
+        issubdtype_calls += 1
+        return original_issubdtype(*args, **kwargs)
+
+    monkeypatch.setattr(np, "asarray", counting_asarray)
+    monkeypatch.setattr(np, "issubdtype", counting_issubdtype)
+
+    result = formatter.recursive_tensorize(
+        {
+            "image": image_list,
+            "ids": [1, 2, 3, 4],
+            "mask": [True, False],
+            "scores": [0.5, 1.5],
+            "batch_ints": [np.int64(1), np.int64(2), np.int64(3)],
+            "labels": ["a", "b", None],
+            "ragged": ragged_int64,
+            "nullable_strings": nullable_strings,
+        }
+    )
+
+    assert asarray_calls == 5, f"expected 5 batched np.asarray calls, saw {asarray_calls}"
+    assert issubdtype_calls == 0, f"expected 0 np.issubdtype calls on ndarray fast path, saw {issubdtype_calls}"
+    assert result["image"].shape == (3, 16, 16)
+    assert result["image"].dtype == original_asarray(0).dtype
+    np.testing.assert_array_equal(result["ids"], original_asarray([1, 2, 3, 4]))
+    np.testing.assert_array_equal(result["mask"], original_asarray([True, False]))
+    np.testing.assert_array_equal(result["scores"], original_asarray([0.5, 1.5]))
+    np.testing.assert_array_equal(result["batch_ints"], original_asarray([1, 2, 3], dtype=np.int64))
+    assert result["labels"].dtype == object
+    assert result["labels"].tolist() == ["a", "b", None]
+    assert result["ragged"].dtype == object
+    assert [row.tolist() for row in result["ragged"]] == [[1, 2], [3, 4, 5], [6]]
+    assert result["nullable_strings"].dtype == object
+    assert result["nullable_strings"].tolist() == ["alpha", None, "gamma"]
+
+
+def test_numpy_formatter_nested_lists_and_arrays_preserve_edge_cases():
+    formatter = NumpyFormatter()
+
+    class ArraySubclass(np.ndarray):
+        pass
+
+    class PlainListSubclass(list):
+        pass
+
+    class ArrayLikeList(list):
+        def __array__(self):
+            return np.array([10, 20], dtype=np.int32)
+
+    readonly_strings = np.array(["a", None, "c"], dtype=object)
+    readonly_strings.flags.writeable = False
+    object_subclass = np.empty(2, dtype=object).view(ArraySubclass)
+    object_subclass[0] = np.array([1, 2], dtype=np.int32)
+    object_subclass[1] = np.array([3], dtype=np.int32)
+
+    mixed = formatter.recursive_tensorize(
+        {
+            "int_float": [1, 2.5],
+            "nested_mixed": [[1, 2.5], [3, 4]],
+            "nested_strings": [["a"], ["b"]],
+            "bool_int": [True, 1],
+            "overflow_int": [1, 1 << 63],
+            "mixed_timedelta": [np.timedelta64(1, "s"), np.timedelta64(2, "ns")],
+            "scalar_text": "hello",
+            "scalar_none": None,
+        }
+    )
+
+    assert mixed["int_float"].dtype == object
+    assert mixed["int_float"][0].dtype == np.asarray(0).dtype
+    assert mixed["int_float"][1].dtype == np.float64
+    assert mixed["nested_mixed"].dtype == object
+    assert mixed["nested_strings"].shape == (2, 1)
+    assert mixed["nested_strings"].dtype == object
+    assert mixed["bool_int"].dtype == object
+    assert mixed["bool_int"][0].dtype == np.bool_
+    assert mixed["bool_int"][1].dtype == np.asarray(0).dtype
+    assert mixed["overflow_int"].dtype == object
+    assert mixed["overflow_int"][0].dtype == np.int64
+    assert mixed["overflow_int"][1].dtype == np.uint64
+    assert mixed["mixed_timedelta"].dtype == object
+    assert mixed["mixed_timedelta"][0].dtype == np.dtype("m8[s]")
+    assert mixed["mixed_timedelta"][1].dtype == np.dtype("m8[ns]")
+    assert mixed["scalar_text"] == "hello"
+    assert mixed["scalar_none"] is None
+
+    edge_structures = formatter.recursive_tensorize(
+        {
+            "ragged_outer": [[1, 2], [3]],
+            "ragged_inner": [[[1, 2]], [[3, 4, 5]]],
+            "mixed_list_tuple": [[1, 2], (3, 4)],
+            "empty": [],
+            "nested_empty": [[]],
+            "bool_array": np.array([True, False], dtype=np.bool_),
+            "big_endian_int": np.array([1, 2], dtype=">i8"),
+            "big_endian_float": np.array([1.5, 2.5], dtype=">f4"),
+            "timedelta_array": np.array([1, 2], dtype="m8[s]"),
+            "subclass_int": np.array([1, 2], dtype=np.int32).view(ArraySubclass),
+            "subclass_float": np.array([1.5, 2.5], dtype=np.float64).view(ArraySubclass),
+            "subclass_str": np.array(["x", "y"]).view(ArraySubclass),
+            "subclass_object": object_subclass,
+            "plain_list_subclass": PlainListSubclass([1, 2]),
+            "array_like_list": ArrayLikeList([1, 2]),
+            "readonly_strings": readonly_strings,
+        }
+    )
+
+    assert edge_structures["ragged_outer"].dtype == object
+    assert [row.shape for row in edge_structures["ragged_outer"]] == [(2,), (1,)]
+    assert edge_structures["ragged_inner"].dtype == object
+    assert [row.shape for row in edge_structures["ragged_inner"]] == [(1, 2), (1, 3)]
+    assert edge_structures["mixed_list_tuple"].shape == (2, 2)
+    assert edge_structures["empty"].shape == (0,)
+    assert edge_structures["empty"].dtype == object
+    assert edge_structures["nested_empty"].shape == (1, 0)
+    assert edge_structures["nested_empty"].dtype == object
+    assert edge_structures["bool_array"].dtype == np.bool_
+    assert edge_structures["big_endian_int"].dtype == np.dtype(np.int64)
+    assert edge_structures["big_endian_float"].dtype == np.dtype(np.float32)
+    assert edge_structures["timedelta_array"].dtype == np.dtype(np.int64)
+    assert type(edge_structures["subclass_int"]) is np.ndarray
+    assert edge_structures["subclass_int"].dtype == np.dtype(np.int64)
+    assert edge_structures["subclass_float"].dtype == np.dtype(np.float32)
+    assert edge_structures["subclass_str"].tolist() == ["x", "y"]
+    assert edge_structures["subclass_object"].dtype == object
+    assert [row.dtype for row in edge_structures["subclass_object"]] == [np.dtype(np.int64), np.dtype(np.int64)]
+    np.testing.assert_array_equal(edge_structures["plain_list_subclass"], np.array([1, 2]))
+    np.testing.assert_array_equal(edge_structures["array_like_list"], np.array([10, 20], dtype=np.int64))
+    assert edge_structures["readonly_strings"].flags.writeable
+    assert edge_structures["readonly_strings"].tolist() == ["a", None, "c"]
+
+    f32_formatter = NumpyFormatter(dtype=np.float32)
+    str_formatter = NumpyFormatter(dtype=str)
+    fortran_formatter = NumpyFormatter(order="F")
+    like_formatter = NumpyFormatter(like=np.empty(0))
+    none_dtype_formatter = NumpyFormatter(dtype=None)
+    copy_formatter = NumpyFormatter(copy=True)
+    source_int64 = np.array([1, 2, 3], dtype=np.int64)
+    source_float64 = np.array([1.0, 2.0], dtype=np.float64)
+    source_bool = np.array([True, False], dtype=np.bool_)
+
+    f32_out = f32_formatter.recursive_tensorize({"x": [[1.0, 2.0], [3.0, 4.0]]})
+    str_out = str_formatter.recursive_tensorize({"x": [1, 100]})
+    fortran_out = fortran_formatter.recursive_tensorize({"x": [[1, 2], [3, 4]]})
+    like_out = like_formatter.recursive_tensorize({"x": [1, 2, 3]})
+    none_dtype_out = none_dtype_formatter.recursive_tensorize({"x": np.array([1, 2], dtype=np.int32)})
+    copy_out = copy_formatter.recursive_tensorize({"i": source_int64, "f": source_float64, "b": source_bool})
+
+    assert f32_out["x"].dtype == np.float32
+    assert f32_out["x"].shape == (2, 2)
+    assert str_out["x"].dtype == object
+    assert [elem.dtype for elem in str_out["x"]] == [np.dtype("<U1"), np.dtype("<U3")]
+    assert fortran_out["x"].flags.c_contiguous
+    assert not fortran_out["x"].flags.f_contiguous
+    np.testing.assert_array_equal(like_out["x"], np.array([1, 2, 3]))
+    assert none_dtype_out["x"].dtype == np.int32
+    assert copy_out["i"] is not source_int64
+    assert copy_out["f"].dtype == np.float32
+    assert copy_out["b"] is not source_bool
+    np.testing.assert_array_equal(copy_out["i"], source_int64)
+
+    structured_dtype = np.dtype([("a", "i4"), ("b", "i4")])
+    structured_formatter = NumpyFormatter(dtype=structured_dtype)
+    structured_out = structured_formatter.recursive_tensorize({"tuples": [(1, 2), (3, 4)], "lists": ([1, 2], [3, 4])})
+    assert structured_out["tuples"].shape == (2, 2)
+    assert structured_out["tuples"].dtype == structured_dtype
+    assert structured_out["lists"].shape == (2, 2)
+    assert structured_out["lists"].dtype == structured_dtype
+
+    subarray_formatter = NumpyFormatter(dtype="(2,)i4")
+    subarray_out = subarray_formatter.recursive_tensorize({"tuples": [(1, 2), (3, 4)], "lists": ([1, 2], [3, 4])})
+    assert subarray_out["tuples"].shape == (2, 2, 2)
+    assert subarray_out["tuples"].dtype == np.int32
+    assert subarray_out["lists"].shape == (2, 2, 2)
+    assert subarray_out["lists"].dtype == np.int32
+
+
+def test_iterable_dataset_map_and_batch_with_format_numpy():
+    def generate_rows():
+        for i in range(4):
+            yield {"values": [[i, i + 1], [i + 2, i + 3]], "label": i % 2, "drop_me": i}
+
+    ds = IterableDataset.from_generator(generate_rows).map(
+        lambda x: {"values": x["values"], "label": x["label"]},
+        remove_columns=["drop_me"],
+    )
+    rows = list(ds.with_format("numpy"))
+    batches = list(ds.with_format("numpy").batch(batch_size=2))
+
+    assert len(rows) == 4
+    assert all(isinstance(row["values"], np.ndarray) and row["values"].shape == (2, 2) for row in rows)
+    assert len(batches) == 2
+    assert all(batch["values"].shape == (2, 2, 2) and batch["label"].shape == (2,) for batch in batches)
