@@ -9,6 +9,7 @@ import pytest
 from fsspec.registry import _registry as _fsspec_registry
 from fsspec.spec import AbstractFileSystem
 
+from datasets import load_dataset
 from datasets.data_files import (
     DataFilesDict,
     DataFilesList,
@@ -262,6 +263,55 @@ def test_resolve_pattern_locally_with_extensions(complex_data_dir, pattern, size
     else:
         with pytest.raises(FileNotFoundError):
             resolve_pattern(pattern, complex_data_dir, allowed_extensions=extensions)
+
+
+def test_resolve_pattern_locally_with_case_insensitive_extensions(tmp_path):
+    for name in ["train.CSV", "data.JSONL", "shard.Parquet", "compressed.CSV.GZ", "notes.BIN"]:
+        (tmp_path / name).touch()
+
+    resolved = resolve_pattern("**", str(tmp_path), allowed_extensions=[".csv", ".jsonl", ".parquet"])
+    assert sorted(os.path.basename(f) for f in resolved) == [
+        "compressed.CSV.GZ",
+        "data.JSONL",
+        "shard.Parquet",
+        "train.CSV",
+    ]
+
+    resolved_upper_arg = resolve_pattern("**", str(tmp_path), allowed_extensions=[".CSV"])
+    assert sorted(os.path.basename(f) for f in resolved_upper_arg) == [
+        "compressed.CSV.GZ",
+        "train.CSV",
+    ]
+
+    with pytest.raises(FileNotFoundError):
+        resolve_pattern("**", str(tmp_path), allowed_extensions=[".xml"])
+
+
+def test_DataFilesList_filter_case_insensitive_extensions():
+    files = DataFilesList(
+        [
+            "/data/train.CSV",
+            "/data/data.JSONL",
+            "/data/shard.Parquet",
+            "/data/compressed.CSV.GZ",
+            "/data/notes.BIN",
+        ],
+        origin_metadata=[()] * 5,
+    )
+    assert files.filter(extensions=[".csv"]) == ["/data/train.CSV", "/data/compressed.CSV.GZ"]
+    assert files.filter(extensions=[".jsonl", ".parquet"]) == ["/data/data.JSONL", "/data/shard.Parquet"]
+    assert files.filter(extensions=[".CSV"]) == ["/data/train.CSV", "/data/compressed.CSV.GZ"]
+
+
+def test_load_dataset_with_uppercase_extension(tmp_path):
+    data_dir = tmp_path / "uppercase_csv"
+    data_dir.mkdir()
+    (data_dir / "train.CSV").write_text("a,b\n1,hello\n2,world\n", encoding="utf-8")
+    (data_dir / "notes.BIN").write_text("ignored", encoding="utf-8")
+
+    ds = load_dataset(str(data_dir), cache_dir=str(tmp_path / "cache"))
+    assert list(ds.keys()) == ["train"]
+    assert ds["train"].to_dict() == {"a": [1, 2], "b": ["hello", "world"]}
 
 
 def test_fail_resolve_pattern_locally(complex_data_dir):

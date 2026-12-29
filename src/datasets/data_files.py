@@ -386,10 +386,11 @@ def resolve_pattern(
         matched_paths.append(filepath)
     # ignore .ipynb and __pycache__, but keep /../
     if allowed_extensions is not None:
+        allowed_extensions_lower = {ext.lower() for ext in allowed_extensions}
         out = [
             filepath
             for filepath in matched_paths
-            if any("." + suffix in allowed_extensions for suffix in xbasename(filepath).split(".")[1:])
+            if any("." + suffix.lower() in allowed_extensions_lower for suffix in xbasename(filepath).split(".")[1:])
         ]
         if len(out) < len(matched_paths):
             invalid_matched_files = list(set(matched_paths) - set(out))
@@ -634,7 +635,7 @@ class DataFilesList(list[str]):
         patterns = []
         if extensions:
             ext_pattern = "|".join(re.escape(ext) for ext in extensions)
-            patterns.append(re.compile(f".*({ext_pattern})(\\..+)?$"))
+            patterns.append(re.compile(f".*({ext_pattern})(\\..+)?$", re.IGNORECASE))
         if file_names:
             fn_pattern = "|".join(re.escape(fn) for fn in file_names)
             patterns.append(re.compile(rf".*[\/]?({fn_pattern})$"))
