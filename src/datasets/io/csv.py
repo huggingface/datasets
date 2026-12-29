@@ -3,6 +3,7 @@ import os
 from typing import BinaryIO, Optional, Union
 
 import fsspec
+import numpy as np
 
 from .. import Dataset, Features, NamedSplit, config
 from ..formatting import query_table
@@ -105,9 +106,11 @@ class CsvDatasetWriter:
             key=slice(offset, offset + self.batch_size),
             indices=self.dataset._indices,
         )
-        csv_str = batch.to_pandas(integer_object_nulls=True).to_csv(
-            path_or_buf=None, header=header if (offset == 0) else False, index=index, **to_csv_kwargs
-        )
+        # Arrow list columns become NumPy arrays, whose display can elide values with an ellipsis.
+        with np.printoptions(threshold=np.inf):
+            csv_str = batch.to_pandas(integer_object_nulls=True).to_csv(
+                path_or_buf=None, header=header if (offset == 0) else False, index=index, **to_csv_kwargs
+            )
         return csv_str.encode(self.encoding)
 
     def _write(self, file_obj: BinaryIO, header, index, **to_csv_kwargs) -> int:
