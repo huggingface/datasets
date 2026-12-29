@@ -779,17 +779,29 @@ class SharedBlockCacheFileSystem(AbstractFileSystem):
                 self._ls_cache.clear()
                 self._fetchers.clear()
             else:
-                prefix = path.rstrip("/") + "/"
-                for cached in [p for p in self._info_cache if p == path or p.startswith(prefix)]:
+                # "/a" and "/a/" name the same entry, but cache keys keep
+                # whichever spelling the caller used, so compare normalised
+                # spellings; the root "/" keeps its slash rather than
+                # normalising to ""
+                def normalize(p: str) -> str:
+                    return p.rstrip("/") or "/"
+
+                normalized = normalize(path)
+                prefix = normalized.rstrip("/") + "/"
+                for cached in [p for p in self._info_cache if normalize(p) == normalized or p.startswith(prefix)]:
                     del self._info_cache[cached]
-                for signature in [s for s in self._fetchers if s[0] == path or s[0].startswith(prefix)]:
+                for signature in [
+                    s for s in self._fetchers if normalize(s[0]) == normalized or s[0].startswith(prefix)
+                ]:
                     del self._fetchers[signature]
                 # a listing is stale if it is the invalidated path, below it, or
                 # an ancestor directory whose entries include it
                 for cached in [
                     p
                     for p in self._ls_cache
-                    if p == path or p.startswith(prefix) or path.startswith(p.rstrip("/") + "/")
+                    if normalize(p) == normalized
+                    or p.startswith(prefix)
+                    or normalized.startswith(normalize(p).rstrip("/") + "/")
                 ]:
                     del self._ls_cache[cached]
         self.target.invalidate_cache(path)
