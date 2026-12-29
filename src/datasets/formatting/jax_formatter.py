@@ -147,6 +147,8 @@ class JaxFormatter(TensorFormatter[Mapping, "jax.Array", Mapping]):
             if data_struct.dtype == object:  # jax arrays cannot be instantied from an array of objects
                 return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         elif isinstance(data_struct, (list, tuple)):
+            if self._get_uniform_primitive_spec(data_struct) is not None:
+                return self._tensorize(data_struct)
             return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         return self._tensorize(data_struct)
 

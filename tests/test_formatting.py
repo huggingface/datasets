@@ -1146,3 +1146,173 @@ def test_iterable_dataset_map_with_format_torch():
     formatted = list(ds.with_format("torch"))
     assert len(formatted) == 4
     assert all(isinstance(row["values"], torch.Tensor) and row["values"].shape == (3,) for row in formatted)
+
+
+def test_numpy_formatter_nested_python_lists_single_array_call(monkeypatch):
+    formatter = NumpyFormatter()
+    image_list = [[[i + j + k for k in range(16)] for j in range(16)] for i in range(3)]
+
+    call_count = 0
+    orig_asarray = np.asarray
+
+    def counting_asarray(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_asarray(*args, **kwargs)
+
+    monkeypatch.setattr(np, "asarray", counting_asarray)
+
+    result = formatter.recursive_tensorize(
+        {"image": image_list, "ids": [1, 2, 3, 4], "mask": [True, False], "floats": ((1.0, 2.0), (3.0, 4.0))}
+    )
+    assert call_count == 4, f"Expected 1 np.asarray call per field (4 total), got {call_count}"
+    assert result["image"].shape == (3, 16, 16)
+    assert result["image"].dtype == np.int64
+    assert np.array_equal(result["ids"], orig_asarray([1, 2, 3, 4], dtype=np.int64))
+    assert np.array_equal(result["mask"], orig_asarray([True, False], dtype=bool))
+    assert result["floats"].shape == (2, 2) and result["floats"].dtype == np.float64
+
+
+def test_numpy_formatter_nested_python_lists_edge_cases():
+    formatter = NumpyFormatter()
+
+    # Mixed numeric types preserve per-element fallback
+    mixed = formatter.recursive_tensorize({"a": [1, 2.5], "b": [True, 1]})
+    assert isinstance(mixed["a"], np.ndarray) and mixed["a"].dtype == object
+    assert mixed["a"][0].dtype == np.int64 and mixed["a"][1].dtype == np.float64
+    assert isinstance(mixed["b"], np.ndarray) and mixed["b"].dtype == object
+    assert mixed["b"][0].dtype == np.bool_ and mixed["b"][1].dtype == np.int64
+
+    # Out-of-range ints preserve per-element fallback instead of silently casting to float64
+    overflow = formatter.recursive_tensorize({"x": [1, 2**63 + 1]})
+    assert isinstance(overflow["x"], np.ndarray) and overflow["x"].dtype == object
+
+    # Ragged lists preserve per-sublist fallback
+    ragged = formatter.recursive_tensorize({"outer": [[1, 2], [3]], "inner": [[[1, 2]], [[3, 4, 5]]]})
+    assert ragged["outer"].dtype == object and [t.shape for t in ragged["outer"]] == [(2,), (1,)]
+    assert ragged["inner"].dtype == object and [t.shape for t in ragged["inner"]] == [(1, 2), (1, 3)]
+
+    # Empty lists, strings, and kwargs
+    empty_and_str = formatter.recursive_tensorize({"empty": [], "nested_empty": [[]], "strings": ["a", "b"]})
+    assert empty_and_str["empty"].shape == (0,) and empty_and_str["empty"].dtype == object
+    assert empty_and_str["nested_empty"].shape == (1, 0) and empty_and_str["nested_empty"].dtype == object
+    assert empty_and_str["strings"].tolist() == ["a", "b"]
+
+    f16 = NumpyFormatter(dtype=np.float16)
+    out = f16.recursive_tensorize({"x": [[1.0, 2.0], [3.0, 4.0]]})
+    assert out["x"].dtype == np.float16 and out["x"].shape == (2, 2)
+
+
+@require_jax
+def test_jax_formatter_nested_python_lists_single_array_call(monkeypatch):
+    import jax.numpy as jnp
+
+    from datasets.formatting.jax_formatter import JaxFormatter
+
+    formatter = JaxFormatter()
+    image_list = [[[i + j + k for k in range(16)] for j in range(16)] for i in range(3)]
+
+    call_count = 0
+    orig_array = jnp.array
+
+    def counting_array(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_array(*args, **kwargs)
+
+    monkeypatch.setattr(jnp, "array", counting_array)
+
+    result = formatter.recursive_tensorize({"image": image_list, "ids": [1, 2, 3, 4], "mask": [True, False]})
+    assert call_count == 3, f"Expected 1 jnp.array call per field (3 total), got {call_count}"
+    assert result["image"].shape == (3, 16, 16)
+    assert jnp.array_equal(result["ids"], orig_array([1, 2, 3, 4]))
+    assert jnp.array_equal(result["mask"], orig_array([True, False]))
+
+
+@require_jax
+def test_jax_formatter_nested_python_lists_edge_cases():
+    import jax.numpy as jnp
+
+    from datasets.formatting.jax_formatter import JaxFormatter
+
+    formatter = JaxFormatter()
+
+    # Mixed numeric types preserve per-element list fallback
+    mixed = formatter.recursive_tensorize({"a": [1, 2.5], "b": [True, 1]})
+    assert isinstance(mixed["a"], list) and len(mixed["a"]) == 2
+    assert mixed["a"][0].dtype != mixed["a"][1].dtype
+    assert isinstance(mixed["b"], list) and len(mixed["b"]) == 2
+    assert mixed["b"][0].dtype == jnp.bool_ and mixed["b"][1].dtype != jnp.bool_
+
+    # Ragged lists at outer and inner depths preserve per-sublist fallback
+    ragged = formatter.recursive_tensorize({"outer": [[1, 2], [3]], "inner": [[[1, 2]], [[3, 4, 5]]]})
+    assert isinstance(ragged["outer"], list) and [tuple(t.shape) for t in ragged["outer"]] == [(2,), (1,)]
+    assert isinstance(ragged["inner"], list) and [tuple(t.shape) for t in ragged["inner"]] == [(1, 2), (1, 3)]
+
+    # Empty lists, strings, and kwargs
+    empty_and_str = formatter.recursive_tensorize({"empty": [], "nested_empty": [[]], "strings": ["a", "b"]})
+    assert empty_and_str["empty"] == []
+    assert empty_and_str["nested_empty"] == [[]]
+    assert empty_and_str["strings"] == ["a", "b"]
+
+    f16 = JaxFormatter(dtype=jnp.float16)
+    out = f16.recursive_tensorize({"x": [[1.0, 2.0], [3.0, 4.0]]})
+    assert out["x"].dtype == jnp.float16 and out["x"].shape == (2, 2)
+
+
+@require_tf
+def test_tf_formatter_nested_python_lists_single_tensor_call(monkeypatch):
+    import tensorflow as tf
+
+    from datasets.formatting.tf_formatter import TFFormatter
+
+    formatter = TFFormatter()
+    image_list = [[[i + j + k for k in range(16)] for j in range(16)] for i in range(3)]
+
+    call_count = 0
+    orig_convert = tf.convert_to_tensor
+
+    def counting_convert(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_convert(*args, **kwargs)
+
+    monkeypatch.setattr(tf, "convert_to_tensor", counting_convert)
+
+    result = formatter.recursive_tensorize({"image": image_list, "ids": [1, 2, 3, 4], "mask": [True, False]})
+    assert call_count == 3, f"Expected 1 tf.convert_to_tensor call per field (3 total), got {call_count}"
+    assert result["image"].shape == (3, 16, 16)
+    assert result["image"].dtype == tf.int32
+    assert tf.reduce_all(tf.equal(result["ids"], orig_convert([1, 2, 3, 4], dtype=tf.int32)))
+    assert tf.reduce_all(tf.equal(result["mask"], orig_convert([True, False], dtype=tf.bool)))
+
+
+@require_tf
+def test_tf_formatter_nested_python_lists_edge_cases():
+    import tensorflow as tf
+
+    from datasets.formatting.tf_formatter import TFFormatter
+
+    formatter = TFFormatter()
+
+    # Mixed numeric types preserve per-element list fallback
+    mixed = formatter.recursive_tensorize({"a": [1, 2.5], "b": [True, 1]})
+    assert isinstance(mixed["a"], list) and len(mixed["a"]) == 2
+    assert mixed["a"][0].dtype == tf.int32 and mixed["a"][1].dtype == tf.float32
+    assert isinstance(mixed["b"], list) and len(mixed["b"]) == 2
+    assert mixed["b"][0].dtype == tf.bool and mixed["b"][1].dtype == tf.int32
+
+    # Ragged 1-D lists still consolidate into a RaggedTensor; deeper ragged lists stay lists
+    ragged = formatter.recursive_tensorize({"outer": [[1, 2], [3]], "inner": [[[1, 2]], [[3, 4, 5]]]})
+    assert isinstance(ragged["outer"], tf.RaggedTensor) and ragged["outer"].to_list() == [[1, 2], [3]]
+    assert isinstance(ragged["inner"], list) and [tuple(t.shape) for t in ragged["inner"]] == [(1, 2), (1, 3)]
+
+    # Empty lists, strings, and kwargs
+    empty_and_str = formatter.recursive_tensorize({"empty": [], "nested_empty": [[]], "strings": ["a", "b"]})
+    assert empty_and_str["empty"] == []
+    assert empty_and_str["nested_empty"] == [[]]
+    assert isinstance(empty_and_str["strings"], tf.Tensor) and empty_and_str["strings"].dtype == tf.string
+
+    f64 = TFFormatter(dtype=tf.float64)
+    out = f64.recursive_tensorize({"x": [[1.0, 2.0], [3.0, 4.0]]})
+    assert out["x"].dtype == tf.float64 and out["x"].shape == (2, 2)

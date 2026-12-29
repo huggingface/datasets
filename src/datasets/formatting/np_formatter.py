@@ -96,6 +96,8 @@ class NumpyFormatter(TensorFormatter[Mapping, np.ndarray, Mapping]):
             if data_struct.dtype == object:
                 return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         if isinstance(data_struct, (list, tuple)):
+            if self._get_uniform_primitive_spec(data_struct) is not None:
+                return self._tensorize(data_struct)
             return self._consolidate([self.recursive_tensorize(substruct) for substruct in data_struct])
         return self._tensorize(data_struct)
 
