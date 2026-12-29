@@ -1,3 +1,5 @@
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from datasets import load_dataset
@@ -39,3 +41,40 @@ def test_parquet_columns(parquet_path):
     )
     assert len(ds.features) == 1
     assert len(next(iter(ds))) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_parquet_nested_uuid_values(tmp_path, streaming):
+    value = bytes(range(16))
+    expected = [
+        {"id": value, "ids": [value, None], "record": {"id": value}},
+        {"id": None, "ids": [], "record": None},
+        {"id": value, "ids": None, "record": {"id": None}},
+    ]
+    ids = pa.ListArray.from_arrays(
+        pa.array([0, 2, 2, 2]),
+        pa.array([value, None], type=pa.uuid()),
+        mask=pa.array([False, False, True]),
+    )
+    record = pa.StructArray.from_arrays(
+        [pa.array([value, None, None], type=pa.uuid())],
+        names=["id"],
+        mask=pa.array([False, True, False]),
+    )
+    table = pa.table(
+        {
+            "id": pa.array([value, None, value], type=pa.uuid()),
+            "ids": ids,
+            "record": record,
+        }
+    )
+    path = tmp_path / "uuid.parquet"
+    pq.write_table(table, path, store_schema=False, row_group_size=1)
+    dataset = load_dataset(
+        "parquet",
+        data_files=str(path),
+        split="train",
+        streaming=streaming,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    assert list(dataset) == expected
