@@ -1984,7 +1984,30 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         )
         try:
             _time = time.time()
-            for pa_table in shard.with_format("arrow").iter(writer_batch_size):
+            # The writer combines the gathered rows into a single table anyway.
+            # For single-chunk columns, Arrow can gather the whole batch directly
+            # without first constructing a record batch for every individual row.
+            source = shard.data.table
+            if (
+                shard._indices is not None
+                and source.num_columns
+                and all(column.num_chunks == 1 for column in source.columns)
+            ):
+                def iter_indexed_batches():
+                    for i in range(0, shard.num_rows, writer_batch_size):
+                        indices = shard._indices.fast_slice(i, writer_batch_size).column(0)
+                        try:
+                            table = pc.take(source, indices)
+                        except pa.ArrowException:
+                            # Some types or very large string offsets cannot be gathered
+                            # as a single array. Keep the original slice-based behavior.
+                            table = shard.with_format("arrow")[i : i + writer_batch_size]
+                        yield table
+
+                batches = iter_indexed_batches()
+            else:
+                batches = shard.with_format("arrow").iter(writer_batch_size)
+            for pa_table in batches:
                 writer.write_table(pa_table)
                 num_examples_progress_update += len(pa_table)
                 if time.time() > _time + config.PBAR_REFRESH_TIME_INTERVAL:

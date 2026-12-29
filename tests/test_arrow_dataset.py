@@ -5466,6 +5466,38 @@ def test_dataset_from_dict_with_large_list():
     assert pa.types.is_large_list(ds.data.schema.field("col_1").type)
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_save_indexed_dataset_with_duplicates_and_nested_features(tmp_path, chunked):
+    features = Features({
+        "text": Value("string"),
+        "tokens": LargeList(Value("int32")),
+        "matrix": Array2D(shape=(2, 2), dtype="int32"),
+        "meta": {"score": Value("float32")},
+    })
+    ds = Dataset.from_dict({
+        "text": ["a", None, "", "d", "e", "f"],
+        "tokens": [[], [1, 2], None, [3], [4, 5, 6], []],
+        "matrix": [[[i, i + 1], [i + 2, i + 3]] for i in range(6)],
+        "meta": [{"score": float(i)} if i != 2 else None for i in range(6)],
+    }, features=features)
+    if chunked:
+        ds = concatenate_datasets([ds.select(range(3)), ds.select(range(3, 6))])
+    selected = ds.select([4, 1, 2, 4, 0]).with_format("numpy", columns=["matrix"])
+    expected = selected.with_format(None).to_dict()
+    selected.save_to_disk(tmp_path / "indexed-dataset", num_shards=2)
+    restored = load_from_disk(tmp_path / "indexed-dataset")
+    assert restored.features == features
+    assert restored.format == selected.format
+    assert restored.with_format(None).to_dict() == expected
+
+
+def test_save_indexed_dataset_when_arrow_take_is_not_supported(tmp_path):
+    ds = Dataset.from_dict({"text": ["a", "bb", None, "ddd"]}).select([2, 0, 2, 1])
+    with patch("datasets.arrow_dataset.pc.take", side_effect=pa.ArrowNotImplementedError("take unavailable")):
+        ds.save_to_disk(tmp_path / "fallback", num_shards=2)
+    assert load_from_disk(tmp_path / "fallback").to_dict() == ds.to_dict()
+
+
 def test_dataset_save_to_disk_with_large_list(tmp_path):
     data = {"col_1": [[1, 2], [3, 4]]}
     features = Features({"col_1": LargeList(Value("int64"))})
