@@ -92,6 +92,24 @@ def test_text_sample_by(sample_by, text_file):
     assert generated_content == expected_content
 
 
+@pytest.mark.parametrize("chunksize", [1, 3, 10 << 20])
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        ("alpha\n\n", ["alpha"]),
+        ("alpha\n\n\n", ["alpha"]),
+        ("alpha\n\nbeta\n\n\n", ["alpha", "beta"]),
+    ],
+)
+def test_text_sample_by_paragraph_trailing_newlines(tmp_path, data, expected, chunksize):
+    text_file = tmp_path / "text.txt"
+    text_file.write_bytes(data.encode("utf-8"))
+    text = Text(sample_by="paragraph", encoding="utf-8", chunksize=chunksize)
+    generator = text._generate_tables(base_files=[str(text_file)], files_iterables=[[str(text_file)]])
+    generated_content = pa.concat_tables([table for _, table in generator]).to_pydict()["text"]
+    assert generated_content == expected
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     "encoding, encoding_errors, expected",
