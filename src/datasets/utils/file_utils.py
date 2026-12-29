@@ -938,6 +938,24 @@ def _prepare_single_hop_path_and_storage_options(
     return urlpath, storage_options
 
 
+def with_caching(file: str, caching: Optional[str]) -> str:
+    """Prepend an fsspec caching filesystem protocol to a path, e.g. `"sharedblockcache::hf://.../video.mp4"`.
+
+    Opening the returned path with `xopen` or `fsspec.open` reads the file through that caching filesystem
+    (see `datasets.filesystems.caching` for `"sharedblockcache"`). The cache is shared by all the threads and all
+    the examples of the process, so a file read by several examples (e.g. one remote video file that many rows
+    read different timestamps from) is downloaded only once and served from the cache afterwards.
+
+    Args:
+        file (`str`): Path of the file to read.
+        caching (`str`, *optional*): Fsspec protocol of the caching filesystem, e.g. `"sharedblockcache"`.
+
+    Returns:
+        `str`: The path prefixed with `<caching>::`, or unchanged if `caching` is None.
+    """
+    return f"{caching}::{file}" if caching else file
+
+
 def xopen(file: str, mode="r", *args, download_config: Optional[DownloadConfig] = None, **kwargs):
     """Extend `open` function to support remote files using `fsspec`.
 

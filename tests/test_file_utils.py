@@ -25,6 +25,7 @@ from datasets.utils.file_utils import (
     fsspec_get,
     fsspec_head,
     get_from_cache,
+    with_caching,
     xdirname,
     xexists,
     xgetsize,
@@ -481,6 +482,13 @@ def test_xsplitext(input_path, expected_path_and_ext):
     expected_path = _readd_double_slash_removed_by_path(Path(expected_path).as_posix())
     assert output_path == expected_path
     assert ext == expected_ext
+
+
+def test_with_caching():
+    assert with_caching("hf://datasets/x/y/video.mp4", None) == "hf://datasets/x/y/video.mp4"
+    assert with_caching("hf://datasets/x/y/video.mp4", "sharedblockcache") == (
+        "sharedblockcache::hf://datasets/x/y/video.mp4"
+    )
 
 
 def test_xopen_local(text_path):

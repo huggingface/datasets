@@ -9,7 +9,7 @@ import pyarrow as pa
 from .. import config
 from ..download.download_config import DownloadConfig
 from ..table import array_cast
-from ..utils.file_utils import is_local_path, xopen
+from ..utils.file_utils import is_local_path, with_caching, xopen
 from ..utils.py_utils import no_op_if_value_is_null, string_to_dict
 
 
@@ -129,7 +129,7 @@ class BioSequence:
                 f"A sequence sample should have one of 'path' or 'bytes' but they are missing or None in {value}."
             )
 
-    def decode_example(self, value: dict, token_per_repo_id=None) -> "SeqRecord":
+    def decode_example(self, value: dict, token_per_repo_id=None, caching=None) -> "SeqRecord":
         """Decode example sequence file into a biopython record.
 
         A file may hold many records; this returns the first, because one row is one
@@ -148,6 +148,12 @@ class BioSequence:
                 To access and decode files from private repositories on
                 the Hub, you can pass a dictionary
                 repo_id (`str`) -> token (`bool` or `str`).
+
+            caching (`str`, *optional*):
+                Remote files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a file read by several examples is downloaded only once. Local paths are
+                read directly.
 
         Returns:
             `Bio.SeqRecord.SeqRecord`
@@ -169,7 +175,7 @@ class BioSequence:
                 with open(path, encoding="utf-8") as f:
                     return self._first_record(f, path)
             download_config = DownloadConfig(token=_resolve_token(path, token_per_repo_id))
-            with xopen(path, "r", encoding="utf-8", download_config=download_config) as f:
+            with xopen(with_caching(path, caching), "r", encoding="utf-8", download_config=download_config) as f:
                 return self._first_record(f, path)
         else:
             with StringIO(bytes_.decode("utf-8"), newline=None) as f:

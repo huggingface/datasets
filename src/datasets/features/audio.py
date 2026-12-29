@@ -10,7 +10,7 @@ import pyarrow as pa
 from .. import config
 from ..download.download_config import DownloadConfig
 from ..table import array_cast
-from ..utils.file_utils import is_local_path, is_remote_url, xopen
+from ..utils.file_utils import is_local_path, is_remote_url, with_caching, xopen
 from ..utils.py_utils import no_op_if_value_is_null, string_to_dict
 
 
@@ -162,7 +162,10 @@ class Audio:
             )
 
     def decode_example(
-        self, value: dict, token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None
+        self,
+        value: dict,
+        token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None,
+        caching: Optional[str] = None,
     ) -> "AudioDecoder":
         """Decode example audio file into audio data.
 
@@ -176,6 +179,11 @@ class Audio:
                 To access and decode
                 audio files from private repositories on the Hub, you can pass
                 a dictionary repo_id (`str`) -> token (`bool` or `str`)
+            caching (`str`, *optional*):
+                Remote audio files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a file read by several examples is downloaded only once. Local paths are
+                read directly.
 
         Returns:
             `torchcodec.decoders.AudioDecoder`
@@ -210,7 +218,7 @@ class Audio:
             token = token_per_repo_id.get(source_url_fields["repo_id"]) if source_url_fields is not None else None
 
             download_config = DownloadConfig(token=token)
-            f = xopen(path, "rb", download_config=download_config)
+            f = xopen(with_caching(path, caching), "rb", download_config=download_config)
             audio = AudioDecoder(
                 f, stream_index=self.stream_index, sample_rate=self.sampling_rate, num_channels=self.num_channels
             )
