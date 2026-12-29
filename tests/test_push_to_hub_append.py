@@ -9,6 +9,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pyarrow.parquet as pq
 import pytest
@@ -388,6 +389,21 @@ def test_review_append_new_split_worker_order(hub, tmp_path, monkeypatch):
     )
 
     assert list(load_local_hub(hub, tmp_path)["validation"]["x"]) == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("num_threads", [0, 3])
+def test_append_new_split_forwards_num_threads(hub, tmp_path, num_threads):
+    Dataset.from_dict({"x": [-1]}).push_to_hub(hub.repo_id)
+    push_parquet_shards_to_hub = Dataset._push_parquet_shards_to_hub
+    with patch.object(
+        Dataset, "_push_parquet_shards_to_hub", autospec=True, side_effect=push_parquet_shards_to_hub
+    ) as mock_push_parquet_shards_to_hub:
+        Dataset.from_dict({"x": [0, 1, 2]}).push_to_hub(
+            hub.repo_id, split="validation", append=True, num_shards=3, num_threads=num_threads
+        )
+
+    assert mock_push_parquet_shards_to_hub.call_args.kwargs["num_threads"] == num_threads
+    assert list(load_local_hub(hub, tmp_path)["validation"]["x"]) == [0, 1, 2]
 
 
 @pytest.mark.parametrize(

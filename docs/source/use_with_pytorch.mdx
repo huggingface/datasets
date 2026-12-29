@@ -214,6 +214,9 @@ If the dataset is split in several shards (i.e. if the dataset consists of multi
 
 In this case each worker is given a subset of the list of shards to stream from.
 
+> [!WARNING]
+> [`IterableDataset.take`] combined with `num_workers > 1` splits the `n` examples evenly across the workers, and each worker only takes its share from the shards it was given. If the shards have very different lengths, a worker can run out of examples before it reaches its share, and the `DataLoader` then yields fewer than `n` examples. Making every worker read the same stream would avoid this, but each worker would then download the same data. To always get exactly `n` examples, use `num_workers=0` or make sure the shards have similar sizes.
+
 ### Checkpoint and resume
 
 If you need a DataLoader that you can checkpoint and resume in the middle of training, you can use the `StatefulDataLoader` from [torchdata](https://github.com/pytorch/data):
