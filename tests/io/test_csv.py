@@ -204,3 +204,15 @@ def test_dataset_to_csv_preserves_nullable_int(dtype, big, tmp_path):
     with open(output_csv, newline="") as f:
         rows = list(csv.DictReader(f))
     assert [row["a"] for row in rows] == [str(big), "", "5"]
+
+
+@pytest.mark.parametrize("num_proc", [None, 2])
+def test_dataset_to_csv_preserves_long_sequences(num_proc):
+    tokens = list(range(2048))
+    dataset = Dataset.from_dict({"input_ids": [tokens]})
+    buffer = io.BytesIO()
+
+    dataset.to_csv(buffer, num_proc=num_proc)
+
+    row = next(csv.DictReader(io.StringIO(buffer.getvalue().decode())))
+    assert row["input_ids"].strip("[]").split() == [str(token) for token in tokens]
