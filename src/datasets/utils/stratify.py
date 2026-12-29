@@ -24,15 +24,19 @@ def approximate_mode(class_counts, n_draws, rng):
 
     """
     # this computes a bad approximation to the mode of the
-    # multivariate hypergeometric given by class_counts and n_draws
-    continuous = n_draws * class_counts / class_counts.sum()
+    # multivariate hypergeometric given by class_counts and n_draws.
+    # Each class's share is n_draws * class_counts / total, kept as an integer
+    # quotient and remainder: remainders computed in floating point can differ
+    # for shares that are equal, which would leave a tied class out of the
+    # random tie-break below.
+    scaled = n_draws * np.asarray(class_counts, dtype=np.int64)
+    total = int(np.sum(class_counts))
     # floored means we don't overshoot n_samples, but probably undershoot
-    floored = np.floor(continuous)
+    floored, remainder = np.divmod(scaled, total)
     # we add samples according to how much "left over" probability
     # they had, until we arrive at n_samples
     need_to_add = int(n_draws - floored.sum())
     if need_to_add > 0:
-        remainder = continuous - floored
         values = np.sort(np.unique(remainder))[::-1]
         # add according to remainder, but break ties
         # randomly to avoid biases
