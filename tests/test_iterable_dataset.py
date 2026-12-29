@@ -473,6 +473,80 @@ def test_rebatched_arrow_examples_iterable_restore_existing_partial_checkpoint(d
             assert state["cropped_chunk_length"] == 2
 
 
+@pytest.mark.parametrize("batch_size", [0, 2, 3, 4])
+def test_rebatched_arrow_examples_iterable_promotes_schemas(batch_size):
+    examples = [
+        {"a": 1, "b": None, "c": [], "d": {"x": None}},
+        {"a": 2.5, "b": "hello", "c": [1, 2], "d": {"x": "ok"}},
+        {"a": 3, "b": "world", "c": [], "d": {"x": None}},
+        {"a": 4, "b": None, "c": [3], "d": {"x": "done"}},
+    ]
+
+    def gen():
+        for i, ex in enumerate(examples):
+            yield i, ex
+
+    ex_iterable = RebatchedArrowExamplesIterable(
+        ExamplesIterable(gen, {}),
+        batch_size=batch_size,
+        force_convert_to_arrow=True,
+    )
+    tables = [table for _, table in ex_iterable.iter_arrow()]
+    expected_batch_sizes = (
+        [4] if batch_size <= 0 else ([2, 2] if batch_size == 2 else ([3, 1] if batch_size == 3 else [4]))
+    )
+    assert [table.num_rows for table in tables] == expected_batch_sizes
+
+    merged = pa.concat_tables(tables, promote_options="permissive")
+    assert merged.to_pylist() == [
+        {"a": 1.0, "b": None, "c": [], "d": {"x": None}},
+        {"a": 2.5, "b": "hello", "c": [1, 2], "d": {"x": "ok"}},
+        {"a": 3.0, "b": "world", "c": [], "d": {"x": None}},
+        {"a": 4.0, "b": None, "c": [3], "d": {"x": "done"}},
+    ]
+
+
+def test_rebatched_arrow_examples_iterable_promotes_schemas_across_cropped_chunks():
+    def gen():
+        yield 0, pa.table({"a": [1, 2], "b": [None, None]})
+        yield 1, pa.table({"a": [3, 4, 5], "b": ["x", "y", "z"]})
+
+    ex_iterable = RebatchedArrowExamplesIterable(ArrowExamplesIterable(gen, {}), batch_size=3)
+    tables = [table for _, table in ex_iterable.iter_arrow()]
+    assert [table.to_pydict() for table in tables] == [
+        {"a": [1, 2, 3], "b": [None, None, "x"]},
+        {"a": [4, 5], "b": ["y", "z"]},
+    ]
+
+
+def test_rebatched_arrow_examples_iterable_incompatible_schemas_raise():
+    def gen():
+        yield 0, {"a": 1}
+        yield 1, {"a": "not-an-int"}
+
+    ex_iterable = RebatchedArrowExamplesIterable(
+        ExamplesIterable(gen, {}),
+        batch_size=2,
+        force_convert_to_arrow=True,
+    )
+    with pytest.raises(pa.ArrowTypeError):
+        list(ex_iterable.iter_arrow())
+
+
+def test_iterable_dataset_export_with_leading_nulls():
+    def gen():
+        yield {"a": 1, "b": None}
+        yield {"a": 2, "b": "hello"}
+
+    ds = IterableDataset.from_generator(gen)
+    assert ds.to_dict() == {"a": [1, 2], "b": [None, "hello"]}
+    df = ds.to_pandas()
+    assert df["a"].tolist() == [1, 2]
+    assert pd.isna(df.loc[0, "b"])
+    assert df.loc[1, "b"] == "hello"
+    assert pa.table(ds).to_pydict() == {"a": [1, 2], "b": [None, "hello"]}
+
+
 @pytest.mark.parametrize("seed", [42, 1337, 101010, 123456])
 def test_buffer_shuffled_examples_iterable(seed):
     n, buffer_size = 100, 30
