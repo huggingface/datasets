@@ -9,8 +9,15 @@ from datasets import Dataset, Features, Value, load_dataset
 from datasets.builder import InvalidConfigName
 from datasets.data_files import DataFilesList
 from datasets.packaged_modules.json.json import AGENT_TRACES_FEATURES, Json, JsonConfig, paj
+from datasets.utils.json import find_mixed_struct_types_field_paths
 
 from ..utils import require_teich
+
+
+def test_sparse_json_mixed_structs():
+    rows = [{"a": {"x": 1}}, {"b": 2}, {"a": None}, {"a": {"y": 3}}]
+    assert find_mixed_struct_types_field_paths(rows) == [["a"]]
+    assert find_mixed_struct_types_field_paths(rows, allow_root=True) == [[]]
 
 
 @pytest.fixture
