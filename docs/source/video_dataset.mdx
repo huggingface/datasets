@@ -171,6 +171,18 @@ Load your WebDataset and it will create on column per file suffix (here "mp4" an
 {"bbox": [[302.0, 109.0, 73.0, 52.0]], "categories": [0]}
 ```
 
+It's also possible to have several videos per example, each in its own column (here "base.mp4" and "pose.mp4"):
+
+```
+e39871fd9fd74f55.base.mp4
+e39871fd9fd74f55.pose.mp4
+e39871fd9fd74f55.json
+f18b91585c4d3f3e.base.mp4
+f18b91585c4d3f3e.pose.mp4
+f18b91585c4d3f3e.json
+...
+```
+
 ## Lance
 
 [Lance](https://lance.org) is an open multimodal lakehouse table format. Lance tables can natively store not only text and scalar values,
