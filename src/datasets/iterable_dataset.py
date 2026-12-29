@@ -4944,6 +4944,7 @@ class IterableDataset(DatasetInfoMixin):
         >>> ds.to_dict()
         ```
         """
+        batch_size = batch_size if batch_size is not None else config.DEFAULT_MAX_BATCH_SIZE
         if batched:
             return (
                 Dataset(table, fingerprint="unset").to_dict()
@@ -4997,6 +4998,7 @@ class IterableDataset(DatasetInfoMixin):
                 return cast_table_to_features(table, self.features)
             return table
 
+        batch_size = batch_size if batch_size is not None else config.DEFAULT_MAX_BATCH_SIZE
         if batched:
             return (
                 Dataset(maybe_cast_to_declared_features(table), info=info, fingerprint="unset").to_pandas()
@@ -5038,6 +5040,7 @@ class IterableDataset(DatasetInfoMixin):
         >>> ds.to_polars()
         ```
         """
+        batch_size = batch_size if batch_size is not None else config.DEFAULT_MAX_BATCH_SIZE
         if batched:
             return (
                 Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
