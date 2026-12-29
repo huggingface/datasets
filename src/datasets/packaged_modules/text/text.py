@@ -128,7 +128,7 @@ class Text(datasets.ArrowBasedBuilder):
                             yield Key(shard_idx, batch_idx), self._cast_table(pa_table)
                             batch_idx += 1
                             batch = batch[-1]
-                        if batch:
+                        if batch.strip("\n"):
                             pa_table = pa.Table.from_arrays([pa.array([batch])], names=pa_table_names)
                             yield (shard_idx, batch_idx), self._cast_table(pa_table)
                     elif self.config.sample_by == "document":
