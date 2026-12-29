@@ -4893,3 +4893,12 @@ def test_iterable_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(
         image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
         assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
         assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
+
+
+def test_arrow_columns_remove_first_occurrence():
+    source = ExamplesIterable(generate_examples_fn, {"n": 1})
+    output = pa.Table.from_arrays([[1], [2], [3]], names=["a", "b", "a"])
+    mapped = MappedExamplesIterable(source, lambda _: output, remove_columns=["missing", "a"])
+    _, result = next(mapped._iter_arrow())
+    assert result.column_names == ["b", "a"]
+    assert result.column(1).to_pylist() == [3]
