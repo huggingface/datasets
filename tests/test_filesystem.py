@@ -360,8 +360,10 @@ def test_whole_file_caching_for_small_files(backend):
     assert backend.requests <= 2  # one streaming request for the whole file
 
 
-def test_metadata_is_cached(backend):
+def test_metadata_is_cached(backend, monkeypatch):
     cfs = make_cache(backend, meta_ttl=None)
+    now = 0.0
+    monkeypatch.setattr(cfs, "_now", lambda: now)
     infos = []
     original = backend.info
 
@@ -373,18 +375,23 @@ def test_metadata_is_cached(backend):
     for _ in range(10):
         assert cfs.size("/file.bin") == 4 * 1024 * 1024
     assert len(infos) == 1
-    # a short ttl refreshes it
-    cfs.meta_ttl = 0.001
-    time.sleep(0.01)
+    # The cached entry is fresh until its TTL expires.
+    cfs.meta_ttl = 1.0
+    now = 0.5
+    cfs.size("/file.bin")
+    assert len(infos) == 1
+    now = 1.0
     cfs.size("/file.bin")
     assert len(infos) == 2
 
 
-def test_stale_key_change_invalidates_cache(backend):
+def test_stale_key_change_invalidates_cache(backend, monkeypatch):
     # meta_ttl=None caches file metadata forever: a server side change is only
     # seen after invalidate_cache(), which is the documented behaviour for
     # content-addressed stores such as a pinned Hub revision.
     cfs = make_cache(backend)
+    now = 0.0
+    monkeypatch.setattr(cfs, "_now", lambda: now)
     with cfs.open("/small.json") as f:
         assert f.read() == b'{"hello": "world"}'
     assert backend.requests == 1
@@ -396,8 +403,8 @@ def test_stale_key_change_invalidates_cache(backend):
 
     # with a ttl, the change is picked up on its own
     backend.write("/small.json", b'{"hello": "cosmos"}')
-    cfs.meta_ttl = 0.001
-    time.sleep(0.01)
+    cfs.meta_ttl = 1.0
+    now = 1.0
     with cfs.open("/small.json") as f:
         assert f.read() == b'{"hello": "cosmos"}'
     assert backend.requests == 3
