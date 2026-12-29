@@ -9,7 +9,7 @@ import pytest
 
 from datasets.arrow_dataset import Dataset, DatasetTransformationNotAllowedError
 from datasets.features import Value
-from datasets.search import ElasticSearchIndex, FaissIndex, MissingIndex
+from datasets.search import BaseIndex, ElasticSearchIndex, FaissIndex, MissingIndex, SearchResults
 
 from .utils import require_elasticsearch, require_faiss
 
@@ -259,3 +259,85 @@ class ElasticSearchIndexTest(TestCase):
             best_indices = [indices[0] for indices in total_indices]
             self.assertGreater(np.min(best_scores), 0)
             self.assertListEqual([1, 1, 1], best_indices)
+
+
+class _DummyIndex(BaseIndex):
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def search(self, query, k: int = 10, **kwargs) -> SearchResults:
+        self.calls.append((query, k, kwargs))
+        return self.responses[query]
+
+
+class BaseIndexAndFilteringTest(TestCase):
+    def test_search_batch_forwards_kwargs(self):
+        index = _DummyIndex(
+            {
+                "q1": SearchResults([0.9], [0]),
+                "q2": SearchResults([0.8], [1]),
+            }
+        )
+        scores, indices = index.search_batch(["q1", "q2"], k=3, filter_ids=[0, 1], timeout=5)
+        self.assertEqual(scores, [[0.9], [0.8]])
+        self.assertEqual(indices, [[0], [1]])
+        self.assertEqual(
+            index.calls,
+            [
+                ("q1", 3, {"filter_ids": [0, 1], "timeout": 5}),
+                ("q2", 3, {"filter_ids": [0, 1], "timeout": 5}),
+            ],
+        )
+
+    def test_get_nearest_examples_filters_scores_by_valid_indices_array(self):
+        dset = Dataset.from_dict({"text": ["a", "b", "c", "d"]})
+        # Non-trailing -1 sentinel in indices (e.g. filtered / sparse search)
+        index = _DummyIndex(
+            {
+                "q1": SearchResults(
+                    np.array([-1e38, 0.9, -1e38, 0.4], dtype=np.float32),
+                    np.array([-1, 2, -1, 0], dtype=np.int64),
+                ),
+                "q2": SearchResults(
+                    np.array([-1e38, -1e38], dtype=np.float32),
+                    np.array([-1, -1], dtype=np.int64),
+                ),
+            }
+        )
+        dset._indexes["dummy"] = index
+
+        scores, examples = dset.get_nearest_examples("dummy", "q1", k=4)
+        self.assertIsInstance(scores, np.ndarray)
+        self.assertEqual(scores.dtype, np.float32)
+        np.testing.assert_allclose(scores, np.array([0.9, 0.4], dtype=np.float32))
+        self.assertEqual(examples["text"], ["c", "a"])
+
+        empty_scores, empty_examples = dset.get_nearest_examples("dummy", "q2", k=2)
+        self.assertIsInstance(empty_scores, np.ndarray)
+        self.assertEqual(len(empty_scores), 0)
+        self.assertEqual(empty_examples["text"], [])
+
+    def test_get_nearest_examples_batch_filters_scores_by_valid_indices(self):
+        dset = Dataset.from_dict({"text": ["a", "b", "c", "d"]})
+        index = _DummyIndex(
+            {
+                "q1": SearchResults(
+                    np.array([0.95, -1e38, 0.5], dtype=np.float32),
+                    np.array([3, -1, 1], dtype=np.int64),
+                ),
+                "q2": SearchResults(
+                    [-1.0, 0.7, 0.2],
+                    [-1, 0, 2],
+                ),
+            }
+        )
+        dset._indexes["dummy"] = index
+
+        total_scores, total_examples = dset.get_nearest_examples_batch("dummy", ["q1", "q2"], k=3, extra=True)
+        self.assertEqual(index.calls, [("q1", 3, {"extra": True}), ("q2", 3, {"extra": True})])
+        self.assertIsInstance(total_scores[0], np.ndarray)
+        np.testing.assert_allclose(total_scores[0], np.array([0.95, 0.5], dtype=np.float32))
+        self.assertEqual(total_examples[0]["text"], ["d", "b"])
+        self.assertEqual(total_scores[1], [0.7, 0.2])
+        self.assertEqual(total_examples[1]["text"], ["a", "c"])
