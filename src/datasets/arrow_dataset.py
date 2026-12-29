@@ -604,6 +604,19 @@ def _select_column_metadata(
     return selected or None
 
 
+def _get_mapped_dataset_info(
+    info: DatasetInfo, features: Optional[Features], remove_columns: Optional[list[str]]
+) -> DatasetInfo:
+    info = info.copy()
+    info.features = features
+    # A new column returned by map can reuse the name of a removed input column.
+    if remove_columns and info.column_metadata:
+        info.column_metadata = _select_column_metadata(
+            info.column_metadata, info.column_metadata.keys() - set(remove_columns)
+        )
+    return info
+
+
 def _rename_column_metadata(
     column_metadata: Optional[dict[str, dict[str, str]]], column_mapping: dict[str, str]
 ) -> Optional[dict[str, dict[str, str]]]:
@@ -3554,8 +3567,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             # Check if we've already cached this computation (indexed by a hash)
             if shard_kwargs["cache_file_name"] is not None:
                 if os.path.exists(shard_kwargs["cache_file_name"]) and load_from_cache_file:
-                    info = shard.info.copy()
-                    info.features = features
+                    info = _get_mapped_dataset_info(shard.info, features, remove_columns)
                     return Dataset.from_file(shard_kwargs["cache_file_name"], info=info, split=shard.split)
             raise NonExistentDatasetError
 
@@ -4147,8 +4159,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
 
         if update_data:
             # Create new Dataset from buffer or file
-            info = shard.info.copy()
-            info.features = writer._features
+            info = _get_mapped_dataset_info(shard.info, writer._features, remove_columns)
             if buf_writer is None:
                 yield rank, True, Dataset.from_file(cache_file_name, info=info, split=shard.split)
             else:
