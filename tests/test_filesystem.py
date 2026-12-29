@@ -403,6 +403,73 @@ def test_stale_key_change_invalidates_cache(backend):
     assert backend.requests == 3
 
 
+def test_invalidate_cache_evicts_ancestors_and_descendants():
+    class NestedFS(SlowFS):
+        def ls(self, path, detail=True, **kwargs):
+            path = self._strip_protocol(path).rstrip("/")
+            entries = [
+                {"name": p, "size": len(d), "type": "file"}
+                for p, d in sorted(self.data.items())
+                if p.startswith(path + "/")
+            ]
+            return entries if detail else [e["name"] for e in entries]
+
+    backend = NestedFS(latency=0, skip_instance_cache=True)
+    backend.write("/a/b/file.txt", b"hello")
+    cfs = make_cache(backend, meta_ttl=3600)
+    assert cfs.info("/a/b/file.txt")["size"] == 5
+    assert cfs.ls("/a/b")[0]["size"] == 5
+    with cfs.open("/a/b/file.txt") as f:
+        assert f.read() == b"hello"
+
+    # invalidating a file also evicts its parent directory listing
+    backend.write("/a/b/file.txt", b"hello world!")
+    cfs.invalidate_cache("/a/b/file.txt")
+    assert cfs.ls("/a/b")[0]["size"] == 12
+
+    # invalidating a prefix evicts descendant metadata and fetchers
+    assert cfs.info("/a/b/file.txt")["size"] == 12
+    with cfs.open("/a/b/file.txt") as f:
+        assert f.read() == b"hello world!"
+    backend.write("/a/b/file.txt", b"hello, longer world!")
+    cfs.invalidate_cache("/a")
+    assert cfs.info("/a/b/file.txt")["size"] == 20
+    assert not [s for s in cfs._fetchers if s[0].startswith("/a/")]
+
+    # a trailing slash names the same entry: invalidating "/a/b/" evicts
+    # entries cached as "/a/b", and invalidating "/a/b" evicts "/a/b/"
+    assert cfs.ls("/a/b")[0]["size"] == 20
+    with cfs.open("/a/b/file.txt") as f:
+        assert f.read() == b"hello, longer world!"
+    backend.write("/a/b/file.txt", b"x" * 25)
+    cfs.invalidate_cache("/a/b/")
+    assert cfs.info("/a/b/file.txt")["size"] == 25
+    assert cfs.ls("/a/b")[0]["size"] == 25
+    assert not [s for s in cfs._fetchers if s[0].startswith("/a/")]
+
+    assert cfs.ls("/a/b/")[0]["size"] == 25
+    backend.write("/a/b/file.txt", b"y" * 30)
+    cfs.invalidate_cache("/a/b")
+    assert cfs.ls("/a/b/")[0]["size"] == 30
+
+    # the same holds for an exact file path spelled with a trailing slash
+    assert cfs.info("/a/b/file.txt")["size"] == 30
+    backend.write("/a/b/file.txt", b"z" * 35)
+    cfs.invalidate_cache("/a/b/file.txt/")
+    assert cfs.info("/a/b/file.txt")["size"] == 35
+
+    # the root keeps its slash: invalidating a file evicts the "/" listing,
+    # and invalidating "/" evicts everything below it
+    assert cfs.ls("/")[0]["size"] == 35
+    backend.write("/a/b/file.txt", b"w" * 40)
+    cfs.invalidate_cache("/a/b/file.txt")
+    assert cfs.ls("/")[0]["size"] == 40
+    assert cfs.info("/a/b/file.txt")["size"] == 40
+    backend.write("/a/b/file.txt", b"v" * 45)
+    cfs.invalidate_cache("/")
+    assert cfs.info("/a/b/file.txt")["size"] == 45
+
+
 def test_backend_request_count_is_the_point(backend):
     """Simulate the workload: N samples, each reading a few KB of the same file.
 
