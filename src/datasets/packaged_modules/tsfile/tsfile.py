@@ -34,15 +34,20 @@ not by the split's total size.
 from __future__ import annotations
 
 import datetime as _dt
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from typing import Any, Literal, Optional
 
 import numpy as np
 import pyarrow as pa
+from fsspec.caching import BaseCache, BytesCache, ReadAheadCache
+from packaging.version import Version
 
 import datasets
 from datasets.builder import Key
 from datasets.table import table_cast
+from datasets.utils.file_utils import is_local_path
 from datasets.utils.tqdm import tqdm
 
 
@@ -268,6 +273,10 @@ class TsFile(datasets.ArrowBasedBuilder):
         self._requested_fields = [c.lower() for c in self.config.columns] if self.config.columns else None
 
         all_files = [f for files in data_files.values() for f in files]
+        # Check once before the per-file error policy can skip an incompatible SDK.
+        has_remote_files = any(not is_local_path(file) for file in all_files)
+        if has_remote_files and Version(package_version("tsfile")) < Version("2.5.1"):
+            raise ImportError('Streaming remote TsFiles requires tsfile>=2.5.1. Run pip install -U "tsfile>=2.5.1".')
         scan = self._scan_metadata(all_files)
         if scan is None:
             raise ValueError(
@@ -399,10 +408,10 @@ class TsFile(datasets.ArrowBasedBuilder):
             raise _SkipSplit
 
         readers: dict[str, Any] = {}
-        try:
+        with ExitStack() as stack:
             for file in files:
                 try:
-                    readers[file] = self._open_reader(file)
+                    readers[file] = stack.enter_context(self._open_reader(file))
                 except Exception as e:
                     if self._should_reraise(file, e):
                         raise
@@ -413,12 +422,6 @@ class TsFile(datasets.ArrowBasedBuilder):
                 return
 
             yield from self._iter_device_batches(device_index, file_meta, readers, target_schema)
-        finally:
-            for reader in readers.values():
-                try:
-                    reader.close()
-                except Exception:
-                    pass
 
     def _build_device_index(self, readers: dict):
         """Walk every open reader and build the cross-file device index.
@@ -590,16 +593,14 @@ class TsFile(datasets.ArrowBasedBuilder):
                 ts_parts.append(np.asarray(batch.column(time_col).to_numpy(), dtype=np.int64))
                 for f in fields_to_query:
                     col = batch.column(f)
-                    # tsfile's arrow reader tags TIMESTAMP / DATE field columns
-                    # with a fixed unit (e.g. ``timestamp[ns]``) regardless of
-                    # the value's original write unit. Reinterpret as raw
-                    # int64/int32 ticks so the downstream
-                    # ``pa.array(type=timestamp[<our unit>])`` treats them as
-                    # ticks in the unit declared by our schema, instead of
-                    # cross-unit casting (which would raise on data loss).
                     if pa.types.is_timestamp(col.type):
+                        # TsFile labels timestamps as nanoseconds. Keep the raw ticks so the
+                        # output schema can interpret them in the configured timestamp unit.
                         field_parts[f].append(col.cast(pa.int64()).to_numpy(zero_copy_only=False))
                     elif pa.types.is_date(col.type):
+                        # TsFile 2.5.1 uses local time to convert DATE to Arrow date32. Changes
+                        # in the UTC offset since 1970 can shift a date by one day. The batch
+                        # already contains the converted day count, so we preserve it here.
                         field_parts[f].append(col.cast(pa.int32()).to_numpy(zero_copy_only=False))
                     else:
                         field_parts[f].append(col.to_numpy(zero_copy_only=False))
@@ -722,24 +723,44 @@ class TsFile(datasets.ArrowBasedBuilder):
     # ----- file / error handling ---------------------------------------
 
     @staticmethod
+    @contextmanager
     def _open_reader(file: str):
-        """Open a file as a ``TsFileReader`` after verifying its magic header.
+        """Validate the magic header and keep the source alive until its reader closes.
 
-        The C library's ``TsFileReader`` constructor silently returns an
-        invalid handle for non-tsfile inputs, and any subsequent call on it
-        segfaults. The 6-byte ``TsFile`` magic header is checked first to
-        bail out cleanly.
+        In streaming mode, ``open`` is patched to ``xopen`` and returns a
+        seekable fsspec file object. Pass that object to TsFile so it can
+        seek between metadata and data without reopening the URL as a local path.
+
+        The magic check also prevents invalid files from reaching native code.
         """
         from tsfile import TsFileReader
 
-        try:
-            with open(file, "rb") as fh:
-                header = fh.read(len(_TSFILE_MAGIC))
-        except OSError as e:
-            raise ValueError(f"Cannot open file {file!r}: {e}") from e
-        if header != _TSFILE_MAGIC:
-            raise ValueError(f"File {file!r} is not a valid TsFile (bad magic header).")
-        return TsFileReader(file)
+        with ExitStack() as stack:
+            try:
+                source = stack.enter_context(open(file, "rb"))
+                cache = getattr(source, "cache", None)
+                storage_options = getattr(getattr(source, "fs", None), "storage_options", {})
+                if (
+                    isinstance(cache, (BytesCache, ReadAheadCache))
+                    and cache.size is not None
+                    and cache.blocksize == getattr(source, "DEFAULT_BLOCK_SIZE", None)
+                    and {"block_size", "cache_type", "cache_options"}.isdisjoint(storage_options)
+                ):
+                    # TsFile 2.5.1 caches ranges itself. Disable fsspec's default read-ahead
+                    # without using block_size=0, which makes HTTP and Hub streams non-seekable.
+                    source.cache = BaseCache(0, cache.fetcher, cache.size)
+                header = source.read(len(_TSFILE_MAGIC))
+            except OSError as e:
+                raise ValueError(f"Cannot open file {file!r}: {e}") from e
+            if header != _TSFILE_MAGIC:
+                raise ValueError(f"File {file!r} is not a valid TsFile (bad magic header).")
+            if is_local_path(file):
+                source.close()
+                reader = TsFileReader(file)
+            else:
+                source.seek(0)
+                reader = TsFileReader(source)
+            yield stack.enter_context(reader)
 
     @staticmethod
     def _require_table_model(file: str, schemas) -> None:
