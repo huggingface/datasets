@@ -54,6 +54,24 @@ def test_column_metadata_follows_column_operations():
     assert ds.remove_columns("a").add_column("a", [0, 0, 0]).info.column_metadata == {"b": {"source": "manual"}}
 
 
+def test_column_metadata_map_replaced_column(tmp_path):
+    metadata = {"text": {"language": "en"}, "id": {"source": "manual"}}
+    ds = Dataset.from_dict({"text": ["red"], "fr": ["rouge"], "id": [1]}).with_column_metadata(metadata)
+    cache_file = str(tmp_path / "translated.arrow")
+
+    # Check both the initial map and the result loaded from cache.
+    for _ in range(2):
+        mapped = ds.map(
+            lambda batch: {"text": batch["fr"]},
+            batched=True,
+            remove_columns=["text", "fr"],
+            cache_file_name=cache_file,
+        )
+        assert mapped[0] == {"text": "rouge", "id": 1}
+        assert mapped.info.column_metadata == {"id": {"source": "manual"}}
+    assert ds.info.column_metadata == metadata
+
+
 def test_column_metadata_concatenate_datasets():
     ds1 = _dataset().with_column_metadata({"a": {"unit": "cm"}, "b": {"source": "manual"}})
     ds2 = _dataset().with_column_metadata({"a": {"unit": "cm"}, "b": {"source": "scraped"}})
