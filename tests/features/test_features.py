@@ -468,6 +468,30 @@ def test_decode_nested_example_with_list_types(schema, monkeypatch):
 
 @pytest.mark.parametrize(
     "schema",
+    [LargeList(Audio()), List(Audio())],
+)
+def test_decode_nested_example_with_list_types_passes_caching(schema, monkeypatch):
+    mock_decode_example = MagicMock()
+    monkeypatch.setattr(Audio, "decode_example", mock_decode_example)
+    audio_example = {"path": "dummy_audio_path"}
+    _ = decode_nested_example(schema, [audio_example], caching="sharedblockcache")
+    assert mock_decode_example.call_args.kwargs["caching"] == "sharedblockcache"
+
+
+def test_features_decode_example_passes_caching(monkeypatch):
+    mock_decode_example = MagicMock()
+    monkeypatch.setattr(Audio, "decode_example", mock_decode_example)
+    features = Features({"a": Audio()})
+    features.decode_example({"a": {"path": "dummy_audio_path"}}, caching="sharedblockcache")
+    assert mock_decode_example.call_args.kwargs["caching"] == "sharedblockcache"
+    # `caching` is only passed when it is set, so features that do not support it keep working
+    mock_decode_example.reset_mock()
+    features.decode_example({"a": {"path": "dummy_audio_path"}})
+    assert "caching" not in mock_decode_example.call_args.kwargs
+
+
+@pytest.mark.parametrize(
+    "schema",
     [List(ClassLabel(names=["a", "b"])), LargeList(ClassLabel(names=["a", "b"]))],
 )
 def test_encode_nested_example_with_list_types(schema):

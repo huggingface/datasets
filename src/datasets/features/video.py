@@ -9,7 +9,7 @@ import pyarrow as pa
 from .. import config
 from ..download.download_config import DownloadConfig
 from ..table import array_cast
-from ..utils.file_utils import is_local_path, is_remote_url, xopen
+from ..utils.file_utils import is_local_path, is_remote_url, with_caching, xopen
 from ..utils.py_utils import no_op_if_value_is_null, string_to_dict
 
 
@@ -154,6 +154,7 @@ class Video:
         self,
         value: Union[str, Example],
         token_per_repo_id: Optional[dict[str, Union[bool, str]]] = None,
+        caching: Optional[str] = None,
     ) -> "VideoDecoder":
         """Decode example video file into video data.
 
@@ -168,6 +169,11 @@ class Video:
                 To access and decode
                 video files from private repositories on the Hub, you can pass
                 a dictionary repo_id (`str`) -> token (`bool` or `str`).
+            caching (`str`, *optional*):
+                Remote video files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a video file that many rows read different timestamps from is downloaded
+                only once. Local paths are read directly.
 
         Returns:
             `torchcodec.decoders.VideoDecoder`
@@ -212,6 +218,7 @@ class Video:
                     num_ffmpeg_threads=self.num_ffmpeg_threads,
                     device=self.device,
                     seek_mode=self.seek_mode,
+                    caching=caching,
                 )
         else:
             video = VideoDecoder(
@@ -392,6 +399,7 @@ def hf_video_reader(
     num_ffmpeg_threads: int = 1,
     device: Optional[Union[str, "torch.device"]] = "cpu",
     seek_mode: Literal["exact", "approximate"] = "exact",
+    caching: Optional[str] = None,
 ) -> "VideoDecoder":
     from torchcodec.decoders import VideoDecoder
 
@@ -403,7 +411,7 @@ def hf_video_reader(
     source_url_fields = string_to_dict(source_url, pattern)
     token = token_per_repo_id.get(source_url_fields["repo_id"]) if source_url_fields is not None else None
     download_config = DownloadConfig(token=token)
-    f = xopen(path, "rb", download_config=download_config)
+    f = xopen(with_caching(path, caching), "rb", download_config=download_config)
 
     # Instantiate the VideoDecoder
     stream_id = 0 if len(stream.split(":")) == 1 else int(stream.split(":")[1])
