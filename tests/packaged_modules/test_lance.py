@@ -1,9 +1,11 @@
+import importlib
+
 import lance
 import numpy as np
 import pyarrow as pa
 import pytest
 
-from datasets import load_dataset
+from datasets import DownloadConfig, load_dataset, load_dataset_builder
 
 
 @pytest.fixture
@@ -104,3 +106,34 @@ def test_load_lance_streaming_modes(lance_hf_dataset, streaming):
         items = list(ds)
     assert len(items) == 4
     assert all("id" in item for item in items)
+
+
+@pytest.mark.parametrize("token", [None, "hf_token"])
+def test_hf_storage_options_token(lance_dataset, monkeypatch, token):
+    lance_module = importlib.import_module("datasets.packaged_modules.lance.lance")
+
+    class HfDownloadManager:
+        download_config = DownloadConfig()
+
+        def download(self, data_files):
+            return {"train": ["hf://datasets/user/repo/data/train.lance/_versions/1.manifest"]}
+
+    class StopSplitGenerators(Exception):
+        pass
+
+    def fake_lance_dataset(uri, storage_options):
+        captured_storage_options.append(storage_options)
+        raise StopSplitGenerators
+
+    captured_storage_options = []
+    monkeypatch.setattr(lance_module, "get_token", lambda: token)
+    monkeypatch.setattr(lance, "dataset", fake_lance_dataset)
+    builder = load_dataset_builder(lance_dataset)
+    with pytest.raises(StopSplitGenerators):
+        builder._split_generators(HfDownloadManager())
+    (storage_options,) = captured_storage_options
+    if token is None:
+        # lance rejects "token": None, so anonymous access must not pass the key at all
+        assert "token" not in storage_options
+    else:
+        assert storage_options["token"] == token
