@@ -4680,7 +4680,14 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         else:
             return self._select_contiguous(0, 0, new_fingerprint=new_fingerprint)
 
-        indices_array = pa.array(indices, type=pa.uint64())
+        indices_array = pa.array(indices, type=pa.int64())
+        # `_check_valid_indices_value` above accepts in-range negative indices (Python-style, matching
+        # `__getitem__`), but they cannot be stored directly in the uint64 indices mapping. Normalize any
+        # negative index to `index + size` first; otherwise casting to uint64 raises
+        # `OverflowError: can't convert negative value to unsigned int`.
+        if pc.min(indices_array).as_py() < 0:
+            indices_array = pc.if_else(pc.less(indices_array, 0), pc.add(indices_array, size), indices_array)
+        indices_array = indices_array.cast(pa.uint64())
         # Check if we need to convert indices
         if self._indices is not None:
             indices_array = self._indices.column(0).take(indices_array)
