@@ -25,13 +25,13 @@ For a guide on how to load any type of dataset, take a look at the <a class="und
 
 ## Read frames
 
-Access frames directly from a video using the `VideoReader` using `next()`:
+Use the `VideoDecoder` to read a frame by its zero-based index. The examples below assume a 30 fps RGB video starting at 0 seconds with at least 36 frames.
 
 ```python
 >>> video = dataset[0]["video"]
 >>> first_frame = video.get_frame_at(0)
->>> first_frame.data.shape
-(3, 240, 320)
+>>> first_frame.data.ndim  # channels, height, width
+3
 >>> first_frame.pts_seconds  # timestamp
 0.0
 ```
@@ -40,18 +40,25 @@ To get multiple frames at once, you can call `.get_frames_in_range(start: int, s
 This is the efficient way to obtain a long list of frames refer to the [torchcodec docs](https://meta-pytorch.org/torchcodec/stable/generated/torchcodec.decoders.VideoDecoder.html) to see more functions for effiently accessing the data:
 
 ```python
->>> import torch
->>> frames = video.get_frames_in_range(0, 6, 1)
->>> frames.data.shape
-torch.Size([5, 3, 240, 320])
+>>> frames = video.get_frames_in_range(start=0, stop=6, step=1)
+>>> frames.data.shape[0]  # indices 0 through 5, stop is exclusive
+6
 ```
 
 There is also `.get_frames_played_in_range(start_seconds: float, stop_seconds: float)` to access all frames played whithin a certain time range.
 
 ```python
->>> frames = video.get_frames_played_in_range(.5, 1.2)
->>> frames.data.shape
-torch.Size([42, 3, 240, 320])
+>>> frames = video.get_frames_played_in_range(0.5, 1.2)
+>>> frames.data.shape[0]  # 0.7 seconds at 30 fps
+21
+```
+
+For a sparse selection, pass the indices together. The batch preserves request order and repeated indices.
+
+```python
+>>> frames = video.get_frames_at(indices=[5, 0, 5])
+>>> frames.pts_seconds.tolist() == [5 / 30, 0.0, 5 / 30]
+True
 ```
 
 ## Local files
