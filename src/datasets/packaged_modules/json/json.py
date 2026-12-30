@@ -8,6 +8,7 @@ from typing import Literal, Optional
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.json as paj
 
 import datasets
@@ -100,7 +101,7 @@ class Json(datasets.ArrowBasedBuilder):
             try:
                 pa_table = next(iter(self._generate_tables(**splits[0].gen_kwargs, allow_full_read=False)))[1]
                 self.info.features = datasets.Features.from_arrow_schema(pa_table.schema)
-                if self.config.parse_agent_traces and has_agent_traces_markers(self.info.features):
+                if self.config.parse_agent_traces and has_agent_traces_markers(self.info.features, pa_table=pa_table):
                     self.info.features = AGENT_TRACES_FEATURES
             except FullReadDisallowed:
                 pass
@@ -149,7 +150,10 @@ class Json(datasets.ArrowBasedBuilder):
                 if datasets.config.TEICH_AVAILABLE:
                     from teich import convert_traces_to_training_data
                 else:
-                    raise ImportError("To support decoding agent traces, please install 'teich'.")
+                    raise ImportError(
+                        "To support decoding agent traces, please install 'teich'. "
+                        "If your JSON file is not an agent trace, pass `parse_agent_traces=False` to load it as plain JSON."
+                    )
             json_field_paths = get_json_field_paths_from_feature(self.info.features)
 
         for shard_idx, files_iterable in enumerate(files_iterables):
@@ -176,7 +180,13 @@ class Json(datasets.ArrowBasedBuilder):
                     file_path = original_files[shard_idx]
                     if self.base_path is not None and file_path.startswith(self.base_path):
                         file_path = os.path.relpath(file_path, self.base_path)
-                    training_examples = convert_traces_to_training_data(trace_file)
+                    try:
+                        training_examples = convert_traces_to_training_data(trace_file)
+                    except Exception as e:
+                        raise ValueError(
+                            f"Failed to parse '{file_path}' as agent traces: {e}. "
+                            "If this file is not an agent trace, pass `parse_agent_traces=False` to load it as plain JSON."
+                        ) from e
                     examples = []
                     for i, training_example in enumerate(training_examples):
                         if training_example["metadata"]["trace_type"] == "hermes":
@@ -450,9 +460,24 @@ AGENT_TRACES_FEATURES = datasets.Features(
 )
 
 
-def has_agent_traces_markers(features: datasets.Features) -> bool:
-    for agent_traces_features_marker in AGENT_TRACES_FEATURES_MARKERS.values():
+AGENT_TRACES_MARKER_TYPE_VALUES = {
+    "claude_code_or_pi_or_openclaw": set(AGENT_TRACES_TYPES_VALUES["claude_code"])
+    | set(AGENT_TRACES_TYPES_VALUES["pi"]),
+    "codex": set(AGENT_TRACES_TYPES_VALUES["codex"]),
+    "droid": set(AGENT_TRACES_TYPES_VALUES["droid"]),
+    "sts": set(AGENT_TRACES_TYPES_VALUES["pi"]),
+}
+
+
+def has_agent_traces_markers(features: datasets.Features, pa_table: Optional[pa.Table] = None) -> bool:
+    type_values: Optional[set[str]] = None
+    if pa_table is not None and "type" in pa_table.column_names:
+        type_values = {v for v in pc.unique(pa_table["type"]).to_pylist() if isinstance(v, str)}
+    for marker_name, agent_traces_features_marker in AGENT_TRACES_FEATURES_MARKERS.items():
         if all(feature_marker(features.get(key)) for key, feature_marker in agent_traces_features_marker.items()):
+            expected_types = AGENT_TRACES_MARKER_TYPE_VALUES.get(marker_name)
+            if type_values is not None and expected_types is not None and not (type_values & expected_types):
+                continue
             return True
     return False
 
