@@ -511,6 +511,13 @@ def test_DataFilesPatternsList(text_file):
         data_files_patterns.resolve(base_path="")
 
 
+def test_DataFilesPatternsList_filter_extensions_with_unrestricted_patterns():
+    data_files_patterns = DataFilesPatternsList.from_patterns(["**/*.txt"])
+    filtered = data_files_patterns.filter_extensions([".csv", ".json"])
+    assert list(filtered) == ["**/*.txt"]
+    assert filtered.allowed_extensions == [[".csv", ".json"]]
+
+
 def test_DataFilesPatternsDict(text_file):
     data_files_patterns_dict = DataFilesPatternsDict(
         {"train": DataFilesPatternsList([str(text_file)], allowed_extensions=[None])}
