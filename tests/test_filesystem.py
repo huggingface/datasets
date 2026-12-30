@@ -604,3 +604,18 @@ def test_max_memory_zero_does_not_cache_empty_file(backend):
     cfs = make_cache(backend, max_memory=0)
     assert cfs.cat_file("/empty.bin") == b""
     assert cfs.stats()["cached_blocks"] == 0
+
+
+def test_ls_returns_copies_of_cached_entries(backend):
+    backend.write("/file.bin", b"hello")
+    cfs = make_cache(backend)
+
+    first = cfs.ls("/", detail=True)
+    assert first
+    original_size = first[0]["size"]
+    first[0]["size"] = -1
+    first.clear()
+
+    second = cfs.ls("/", detail=True)
+    assert second
+    assert second[0]["size"] == original_size

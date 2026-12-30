@@ -748,14 +748,14 @@ class SharedBlockCacheFileSystem(AbstractFileSystem):
             entry = self._ls_cache.get(path)
             if self._fresh(entry):
                 out = entry[1]
-                return out if detail else [item["name"] for item in out]
+                return [dict(item) for item in out] if detail else [item["name"] for item in out]
         out = [dict(item) for item in self.target.ls(path, detail=True, **kwargs)]
         for item in out:
             if item.get("name"):
                 item["name"] = self._entry_name(item["name"])
         with self._meta_lock:
             self._ls_cache[path] = (self._now(), out)
-        return out if detail else [item["name"] for item in out]
+        return [dict(item) for item in out] if detail else [item["name"] for item in out]
 
     def _entry_name(self, name: str) -> str:
         """Qualify a name the target returned in its own namespace.
