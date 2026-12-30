@@ -2687,12 +2687,30 @@ class FormattedExamplesIterable(_BaseExamplesIterable):
                 if isinstance(formatter, TensorFormatter)
                 else None  # cast in case features is None
             )
+            features_to_apply = self.features
+            if self.features and self.ex_iterable.is_typed and self.ex_iterable.features:
+                features_to_apply = Features(
+                    {
+                        k: v
+                        for k, v in self.features.items()
+                        if k not in self.ex_iterable.features
+                        or self.ex_iterable.features[k] != v
+                    }
+                )
             for key, example in self.ex_iterable:
                 # don't apply feature types if already applied by ex_iterable (e.g. in case of chained with_format)
-                if self.features and not self.ex_iterable.is_typed:
-                    example = _apply_feature_types_on_example(
-                        example, self.features, token_per_repo_id=self.token_per_repo_id
-                    )
+                if features_to_apply and (
+                    not self.ex_iterable.is_typed
+                    or self.features != self.ex_iterable.features
+                ):
+                    example = {
+                        **example,
+                        **_apply_feature_types_on_example(
+                            example,
+                            features_to_apply,
+                            token_per_repo_id=self.token_per_repo_id,
+                        ),
+                    }
                 if format_dict:
                     example = format_dict(example)
                 yield key, example
