@@ -50,6 +50,7 @@ from .features.features import (
     cast_to_python_objects,
     require_decoding,
 )
+from .filesystems.caching import SharedBlockCacheFileSystem
 from .formatting import (
     ArrowFormatter,
     PythonFormatter,
@@ -1520,6 +1521,9 @@ class MappedExamplesIterable(_BaseExamplesIterable):
         # once, a later `.decode()` call reconfigures decoding from `decoding_dataset` (the dataset `.decode()` was
         # called on) rather than stacking a second decoding step on top of this one.
         self.decoding_pool: Optional[_LazyThreadPoolExecutor] = None
+        # Set by IterableDataset.decode for every decoding step, threaded or not: a later `.decode()` call
+        # reconfigures decoding from the dataset `.decode()` was called on instead of stacking another step.
+        self.is_decoding_step = False
         # sanity checks
         if formatting and formatting.is_table:
             # batch_size should match for iter_arrow
@@ -4667,7 +4671,9 @@ class IterableDataset(DatasetInfoMixin):
             token_per_repo_id=self._token_per_repo_id,
         )
 
-    def decode(self, enable: bool = True, num_threads: Optional[int] = None) -> "IterableDataset":
+    def decode(
+        self, enable: bool = True, num_threads: Optional[int] = None, caching: Optional[str] = None
+    ) -> "IterableDataset":
         """
         Enable or disable the dataset features decoding for audio, image, video.
 
@@ -4697,6 +4703,14 @@ class IterableDataset(DatasetInfoMixin):
                 Enable multithreading for features decoding. Note that [`load_dataset`] already uses a few threads
                 by default when streaming a dataset on HF with decodable features.
                 By default, `num_threads` is set to 32 if at least one feature require decoding, and 0 otherwise.
+            caching (`str`, *optional*):
+                Read the media files through a caching filesystem when decoding. Only `"sharedblockcache"` is
+                available: the paths of the files to decode are then prefixed with `"sharedblockcache::"` and the
+                files are read through a thread-safe block cache that is shared by all the threads and all the
+                examples of the process (see `datasets.filesystems.caching`). This is useful when many examples
+                point to the same remote file, e.g. rows that each read a different timestamp of one video file:
+                the blocks downloaded while decoding the first rows are reused by the following ones instead of
+                being downloaded again. Local files are always read directly, without the cache.
 
         Returns:
             `IterableDataset`: A copy of the dataset with casted features.
@@ -4737,22 +4751,44 @@ class IterableDataset(DatasetInfoMixin):
         >>> for _ in tqdm(ds):  # 2 times faster !
         ...     ...
         ```
+
+        Speed up decoding of frames from videos shared by many rows (e.g. a CSV with one row per video timestamp):
+
+        ```py
+        >>> from datasets import load_dataset
+        >>> ds = load_dataset("username/dataset-with-video-timestamps", split="train", streaming=True)
+        >>> ds = ds.decode(caching="sharedblockcache")  # the video blocks are downloaded once and reused
+        ```
         """
         if not self.features:
             raise ValueError(
                 "Features decoding is only available for datasets with known features, but features are Unknown. "
                 "Please set the datasets features with `ds = ds.cast(features)`."
             )
+        if caching is not None:
+            if not enable:
+                raise ValueError("caching='sharedblockcache' is only useful when decoding is enabled (enable=True).")
+            if caching != SharedBlockCacheFileSystem.protocol:
+                raise ValueError(
+                    f"Unknown caching filesystem {caching!r}. Only {SharedBlockCacheFileSystem.protocol!r} can be "
+                    "used to decode features through a shared block cache."
+                )
         if num_threads is None:
             num_threads = 32 if require_decoding(self.features) else 0
 
         ds = self
         # If decoding is already configured, start again from the dataset it was configured on: examples must be
         # decoded exactly once, so `.decode()` replaces the previous decoding step instead of adding a new one.
-        if isinstance(ds._ex_iterable, MappedExamplesIterable) and ds._ex_iterable.decoding_pool is not None:
+        if isinstance(ds._ex_iterable, MappedExamplesIterable) and ds._ex_iterable.is_decoding_step:
             # The original dataset may still have active iterators using its decoding pool.
+            ex_iterable = ds._ex_iterable.ex_iterable
+            # The decoding step was added by `.map()` which also added a formatting step below it: strip that one
+            # too, since it marks the dataset as typed with the previous decode=False features and would prevent
+            # the decoded features from being applied when iterating over the reconfigured dataset.
+            if isinstance(ex_iterable, FormattedExamplesIterable):
+                ex_iterable = ex_iterable.ex_iterable
             ds = IterableDataset(
-                ds._ex_iterable.ex_iterable,
+                ex_iterable,
                 info=ds.info,
                 split=ds.split,
                 formatting=ds._formatting,
@@ -4760,17 +4796,28 @@ class IterableDataset(DatasetInfoMixin):
                 token_per_repo_id=ds._token_per_repo_id,
             )
 
-        if enable and num_threads:
+        if enable and (num_threads or caching):
             disabled_decoding_features = _features_with_decoding(self.features, False)
             enabled_decoding_features = _features_with_decoding(self.features, True)
             ds = ds.cast(disabled_decoding_features)
-            pool = _LazyThreadPoolExecutor(num_threads)
-            decode_example = partial(enabled_decoding_features.decode_example, token_per_repo_id=ds._token_per_repo_id)
-            func = partial(_apply_async, pool, decode_example)
+            decode_example = partial(
+                enabled_decoding_features.decode_example,
+                token_per_repo_id=ds._token_per_repo_id,
+                caching=caching,
+            )
+            pool = None
+            if num_threads:
+                pool = _LazyThreadPoolExecutor(num_threads)
+                func = partial(_apply_async, pool, decode_example)
+            else:
+                # decode in the main thread: only the file reads go through the caching filesystem
+                func = decode_example
             ds = ds.map(func, features=enabled_decoding_features)
             assert isinstance(ds._ex_iterable, MappedExamplesIterable)
-            ds._ex_iterable.decoding_pool = pool
-            ds._ex_iterable.max_num_running_async_map_functions_in_parallel = 2 * num_threads
+            ds._ex_iterable.is_decoding_step = True
+            if pool is not None:
+                ds._ex_iterable.decoding_pool = pool
+                ds._ex_iterable.max_num_running_async_map_functions_in_parallel = 2 * num_threads
         else:
             ds = ds.cast(_features_with_decoding(ds.features, enable))
         return ds
@@ -4865,7 +4912,7 @@ class IterableDataset(DatasetInfoMixin):
                 .with_format(self._formatting.format_type if self._formatting else None)
             )
             return ds
-        if self._ex_iterable.iter_arrow is not None:
+        if self._ex_iterable.iter_arrow is not None or (self._formatting and self._formatting.is_table):
             return (
                 self.with_format("arrow")
                 .map(
@@ -4999,6 +5046,53 @@ class IterableDataset(DatasetInfoMixin):
         else:
             table = pa.concat_tables(list(self.with_format("arrow").iter(batch_size=1000)))
             return Dataset(table, fingerprint="unset").to_polars(schema_overrides=schema_overrides, rechunk=rechunk)
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None) -> object:
+        """Export the iterable dataset as an Arrow C Stream PyCapsule.
+
+        Implements the Arrow PyCapsule interface so Arrow-aware libraries
+        (such as PyArrow, Polars, or DuckDB) can consume the dataset lazily
+        as a stream of record batches.
+
+        Args:
+            requested_schema (`PyCapsule`, *optional*):
+                An ArrowSchema PyCapsule representing the schema requested by
+                the consumer, or `None`.
+
+        Returns:
+            `PyCapsule`: An ArrowArrayStream PyCapsule.
+        """
+        if self.features is not None:
+            features = self.features
+            schema = features.arrow_schema
+            tables = self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        elif self._ex_iterable.is_typed:
+            resolved = self._resolve_features()
+            features = resolved.features
+            schema = features.arrow_schema
+            tables = resolved.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE)
+        else:
+            arrow_iter = iter(self.with_format("arrow").iter(batch_size=config.DEFAULT_MAX_BATCH_SIZE))
+            first_table = None
+            for candidate in arrow_iter:
+                if candidate.num_columns > 0 or candidate.num_rows > 0:
+                    first_table = candidate
+                    break
+            if first_table is None:
+                return pa.RecordBatchReader.from_batches(pa.schema([]), ()).__arrow_c_stream__(requested_schema)
+            features = Features.from_arrow_schema(first_table.schema)
+            schema = features.arrow_schema
+            tables = itertools.chain([first_table], arrow_iter)
+
+        def _iter_batches() -> Iterator[pa.RecordBatch]:
+            for table in tables:
+                if table.num_rows == 0:
+                    continue
+                if not table.schema.equals(schema, check_metadata=False):
+                    table = cast_table_to_features(table, features)
+                yield from table.to_batches()
+
+        return pa.RecordBatchReader.from_batches(schema, _iter_batches()).__arrow_c_stream__(requested_schema)
 
     def to_csv(
         self,
