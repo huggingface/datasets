@@ -3115,6 +3115,22 @@ def test_iterable_dataset_set_epoch_shuffles_frozen_subset_reproducibly(method, 
     assert list(dataset) == epoch0
 
 
+def test_set_epoch_keeps_buffer_shuffled_train_and_validation_splits_disjoint():
+    dataset = Dataset.from_dict({"id": range(12)}).to_iterable_dataset().shuffle(seed=42)
+    validation = dataset.take(3)
+    train = dataset.skip(3).shuffle(seed=123)
+    held_out = {row["id"] for row in validation}
+    epoch_zero = list(train)
+
+    train.set_epoch(1)
+    epoch_one = list(train)
+    assert {row["id"] for row in epoch_one} == set(range(12)) - held_out
+    assert epoch_one != epoch_zero
+
+    validation.set_epoch(1)
+    assert {row["id"] for row in validation} == held_out
+
+
 def test_iterable_dataset_map(
     dataset: IterableDataset,
 ):

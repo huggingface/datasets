@@ -190,10 +190,17 @@ def _convert_to_arrow(
         yield new_key, pa.Table.from_pylist(cast_to_python_objects(examples, only_1d_for_numpy=True))
 
 
-def shift_ex_examples_rngs(ex_iterable: "_BaseExamplesIterable", value: int) -> "_BaseExamplesIterable":
+def shift_ex_examples_rngs(
+    ex_iterable: "_BaseExamplesIterable", value: int, *, for_epoch: bool = False
+) -> "_BaseExamplesIterable":
     """We need to go through the ex_iterables recursively, create a new seed and return a new iterable, then set it to the containing ex_iterable."""
 
     def set_seed_recursively(ex_iterable):
+        # Shifting a buffer before skip/take changes which rows belong to the split.
+        # Buffers added after the split are still reshuffled each epoch.
+        if for_epoch and isinstance(ex_iterable, (SkipExamplesIterable, TakeExamplesIterable)):
+            if ex_iterable.block_sources_order_when_shuffling and ex_iterable.n > 0:
+                return ex_iterable
         # Keep the original pipeline's children and RNGs for subsequent iterations.
         ex_iterable = copy(ex_iterable)
         if hasattr(ex_iterable, "shift_rngs"):
@@ -3095,7 +3102,7 @@ class IterableDataset(DatasetInfoMixin):
                 ex_iterable = ex_iterable.shuffle_data_sources(np.random.default_rng(self.epoch))
             except DataSourcesShufflingDisallowed:
                 pass  # skip() and take() keep the shard order fixed across epochs.
-            ex_iterable = shift_ex_examples_rngs(ex_iterable, self.epoch)
+            ex_iterable = shift_ex_examples_rngs(ex_iterable, self.epoch, for_epoch=True)
 
         if self._distributed:
             rank = self._distributed.rank
