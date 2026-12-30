@@ -5,9 +5,11 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+import datasets.config
 from datasets import Dataset, Features, Value, load_dataset
 from datasets.builder import InvalidConfigName
 from datasets.data_files import DataFilesList
+from datasets.exceptions import DatasetGenerationError
 from datasets.packaged_modules.json.json import AGENT_TRACES_FEATURES, Json, JsonConfig, paj
 
 from ..utils import require_teich
@@ -944,3 +946,90 @@ def test_json_load_dataset_without_droid_marker_stays_ordinary_json(tmp_path):
 
     assert dataset.column_names == ["type", "id", "version", "timestamp", "message"]
     assert dataset[0]["type"] == "session_start"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(
+            [
+                {"id": "1", "type": "PushEvent", "payload": {"ref": "refs/heads/main", "size": 1}},
+                {"id": "2", "type": "WatchEvent", "payload": {"action": "started"}},
+                {"id": "3", "type": "IssuesEvent", "payload": {"action": "opened", "issue": {"number": 7}}},
+            ],
+            id="github-archive-payload",
+        ),
+        pytest.param(
+            [
+                {"id": "1", "type": "info", "message": {"text": "started"}},
+                {"id": "2", "type": "error", "message": {"code": 500, "detail": "timeout"}},
+            ],
+            id="event-log-message",
+        ),
+        pytest.param(
+            [
+                {"type": ["Place", "https://example.test/vocab/Library"], "name": "Library"},
+                {"type": ["Place"], "name": "Park"},
+            ],
+            id="list-valued-type",
+        ),
+        pytest.param(
+            [
+                {"type": {"kind": "object", "version": 1}, "name": "Item 1"},
+                {"type": {"kind": "object", "version": 2}, "name": "Item 2"},
+            ],
+            id="struct-valued-type",
+        ),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_json_load_dataset_ordinary_event_logs_not_treated_as_agent_traces(tmp_path, rows, streaming):
+    events_file = write_jsonl(tmp_path / "events.jsonl", rows)
+
+    dataset = load_dataset(
+        "json",
+        data_files=events_file,
+        split="train",
+        streaming=streaming,
+        cache_dir=str(tmp_path / "cache"),
+    )
+    loaded = list(dataset)
+
+    assert len(loaded) == len(rows)
+    assert [row["type"] for row in loaded] == [row["type"] for row in rows]
+
+
+def test_json_agent_traces_missing_teich_mentions_parse_agent_traces(tmp_path, monkeypatch):
+    trace_file = write_jsonl(tmp_path / "codex.jsonl", CODEX_AGENT_TRACE_ROWS)
+    monkeypatch.setattr(datasets.config, "TEICH_AVAILABLE", False)
+
+    with pytest.raises(DatasetGenerationError) as exc_info:
+        load_dataset("json", data_files=trace_file, split="train", cache_dir=str(tmp_path / "cache"))
+    assert isinstance(exc_info.value.__cause__, ImportError)
+    assert "parse_agent_traces=False" in str(exc_info.value.__cause__)
+
+
+def test_has_agent_traces_markers_checks_type_values(tmp_path):
+    from datasets.packaged_modules.json.json import has_agent_traces_markers
+
+    # Real codex trace matches both schema and type values
+    codex_table = pa.table(
+        {
+            "type": pa.array(["session_meta", "event_msg"]),
+            "payload": pa.array(['{"id": "s1"}', '{"type": "user_message"}']),
+        }
+    )
+    codex_features = Features({"type": Value("string"), "payload": datasets.Json()})
+    assert has_agent_traces_markers(codex_features, pa_table=codex_table) is True
+
+    # GitHub Archive event log matches column names but not trace type values
+    gh_table = pa.table(
+        {
+            "type": pa.array(["PushEvent", "WatchEvent"]),
+            "payload": pa.array(['{"ref": "main"}', '{"action": "started"}']),
+        }
+    )
+    assert has_agent_traces_markers(codex_features, pa_table=gh_table) is False
+
+    # Backwards compatible when pa_table is omitted
+    assert has_agent_traces_markers(codex_features) is True
