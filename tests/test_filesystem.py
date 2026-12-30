@@ -604,3 +604,54 @@ def test_max_memory_zero_does_not_cache_empty_file(backend):
     cfs = make_cache(backend, max_memory=0)
     assert cfs.cat_file("/empty.bin") == b""
     assert cfs.stats()["cached_blocks"] == 0
+
+
+def test_invalidate_cache_evicts_parent_ls_and_descendants(tmp_path):
+    from datasets.filesystems.caching import SharedBlockCacheFileSystem
+
+    class DummyFS:
+        protocol = ("dummy",)
+
+        def __init__(self):
+            self.files = {
+                "a/b/file.txt": {
+                    "name": "a/b/file.txt",
+                    "size": 5,
+                    "type": "file",
+                    "etag": "v1",
+                }
+            }
+
+        def _strip_protocol(self, p):
+            return p
+
+        def unstrip_protocol(self, p):
+            return p
+
+        def info(self, path, **kwargs):
+            return dict(self.files[path])
+
+        def ls(self, path, detail=True, **kwargs):
+            prefix = path.rstrip("/") + "/"
+            items = [dict(v) for k, v in self.files.items() if k.startswith(prefix)]
+            return items if detail else [i["name"] for i in items]
+
+        def invalidate_cache(self, path=None):
+            pass
+
+    target = DummyFS()
+    fs = SharedBlockCacheFileSystem(fs=target, cache_dir=str(tmp_path), meta_ttl=3600)
+    fs.info("a/b/file.txt")
+    fs.ls("a/b", detail=True)
+    fs._fetchers[("a/b/file.txt", 5)] = lambda s, e: b"hello"
+
+    target.files["a/b/file.txt"]["size"] = 99
+    fs.invalidate_cache("a/b/file.txt")
+    assert fs.ls("a/b", detail=True)[0]["size"] == 99
+
+    fs.info("a/b/file.txt")
+    fs._fetchers[("a/b/file.txt", 99)] = lambda s, e: b"world"
+    target.files["a/b/file.txt"]["size"] = 123
+    fs.invalidate_cache("a")
+    assert fs.info("a/b/file.txt")["size"] == 123
+    assert list(fs._fetchers.keys()) == []
