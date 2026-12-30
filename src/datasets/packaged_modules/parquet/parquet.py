@@ -166,9 +166,9 @@ class Parquet(datasets.ArrowBasedBuilder):
                     name=split_name, gen_kwargs={"files": files, "row_groups_list": [None] * len(files)}
                 )
             )
-        if self.config.columns is not None and set(self.config.columns) != set(self.info.features):
+        if self.config.columns is not None and self.config.columns != list(self.info.features):
             self.info.features = datasets.Features(
-                {col: feat for col, feat in self.info.features.items() if col in self.config.columns}
+                {col: self.info.features[col] for col in self.config.columns if col in self.info.features}
             )
         if self.info.column_metadata:
             self.info.column_metadata = {

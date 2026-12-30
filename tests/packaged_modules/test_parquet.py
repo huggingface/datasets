@@ -39,3 +39,11 @@ def test_parquet_columns(parquet_path):
     )
     assert len(ds.features) == 1
     assert len(next(iter(ds))) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("columns", [["col_3", "col_1"], ["col_3", "col_1", "col_2"]])
+def test_parquet_column_order(parquet_path, streaming, columns):
+    ds = load_dataset("parquet", data_files=parquet_path, split="train", streaming=streaming, columns=columns)
+    assert ds.column_names == columns
+    assert list(next(iter(ds))) == columns
