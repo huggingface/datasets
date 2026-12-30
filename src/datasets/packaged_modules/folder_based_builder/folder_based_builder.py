@@ -401,9 +401,9 @@ class FolderBasedBuilder(datasets.GeneratorBasedBuilder):
                             feature_path[0] + "_file_names", None
                         )
                     elif len(feature_path) == 1 and isinstance(feature_path[0], str):
-                        item[feature_path[0]] = item.pop("file_name", None) or item.pop(
-                            feature_path[0] + "_file_name", None
-                        )
+                        column = feature_path[0]
+                        key = column + "_file_name"
+                        item[column] = item.pop(key if key in item else "file_name", None)
                     elif len(feature_path) == 0:
                         if item is not None:
                             # Guard against path traversal (CWE-22): a crafted `file_name` such as

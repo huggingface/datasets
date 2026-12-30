@@ -415,6 +415,33 @@ def test_data_files_with_custom_image_file_name_column_in_metadata_file(cache_di
 
 
 @require_pil
+@pytest.mark.parametrize("streaming", [False, True])
+def test_named_image_before_default_image_in_metadata(streaming, cache_dir, tmp_path, image_file):
+    from PIL import Image as PILImage
+
+    shutil.copyfile(image_file, tmp_path / "photo.jpg")
+    PILImage.new("L", (2, 2)).save(tmp_path / "mask.png")
+    (tmp_path / "metadata.jsonl").write_text(
+        '{"annotation_file_name": "mask.png", "file_name": "photo.jpg"}\n'
+        '{"annotation_file_name": null, "file_name": "photo.jpg"}\n',
+        encoding="utf-8",
+    )
+    data_files = DataFilesDict.from_patterns(get_data_patterns(str(tmp_path)), tmp_path.as_posix())
+    imagefolder = ImageFolder(data_files=data_files, cache_dir=cache_dir)
+    if streaming:
+        dataset = imagefolder.as_streaming_dataset(split="train")
+    else:
+        imagefolder.download_and_prepare()
+        dataset = imagefolder.as_dataset(split="train")
+
+    annotated, unannotated = dataset
+    assert annotated["annotation"].mode == "L"
+    assert annotated["image"].mode == "RGB"
+    assert unannotated["annotation"] is None
+    assert unannotated["image"].mode == "RGB"
+
+
+@require_pil
 def test_data_files_with_with_metadata_in_different_formats(cache_dir, tmp_path, image_file):
     data_dir = tmp_path / "data_dir_with_metadata_in_different_format"
     data_dir.mkdir(parents=True, exist_ok=True)
