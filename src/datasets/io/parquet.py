@@ -212,6 +212,23 @@ class ParquetDatasetReader(AbstractDatasetReader):
         return dataset
 
 
+class _CountingWriter:
+    """Count the encoded bytes sent to a sink, including sinks that don't support tell()."""
+
+    def __init__(self, file_obj: BinaryIO):
+        self.file_obj = file_obj
+        self.bytes_written = 0
+
+    @property
+    def closed(self):
+        return self.file_obj.closed
+
+    def write(self, data):
+        written = self.file_obj.write(data)
+        self.bytes_written += len(data) if written is None else written
+        return written
+
+
 class ParquetDatasetWriter:
     def __init__(
         self,
@@ -258,12 +275,12 @@ class ParquetDatasetWriter:
 
         Caller is responsible for opening and closing the handle.
         """
-        written = 0
+        sink = _CountingWriter(file_obj)
         _ = parquet_writer_kwargs.pop("path_or_buf", None)
         schema = _with_column_metadata(self.dataset.features.arrow_schema, self.dataset.info.column_metadata)
 
         writer = pq.ParquetWriter(
-            file_obj,
+            sink,
             schema=schema,
             use_content_defined_chunking=self.use_content_defined_chunking,
             write_page_index=self.write_page_index,
@@ -282,11 +299,10 @@ class ParquetDatasetWriter:
                 indices=self.dataset._indices,
             )
             writer.write_table(batch)
-            written += batch.nbytes
 
         # TODO(kszucs): we may want to persist multiple parameters
         if self.use_content_defined_chunking is not False:
             writer.add_key_value_metadata({"content_defined_chunking": json.dumps(self.use_content_defined_chunking)})
 
         writer.close()
-        return written
+        return sink.bytes_written
