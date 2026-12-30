@@ -211,6 +211,30 @@ def test_tar_extract_insecure_files(
         assert error_log in record.msg
 
 
+def test_tar_extract_safe_relative_symlink(tmp_path):
+    import io
+    import tarfile
+
+    archive_path = tmp_path / "internal_symlink.tar"
+    payload = b"target contents"
+    with tarfile.open(archive_path, "w") as archive:
+        target = tarfile.TarInfo("safe.txt")
+        target.size = len(payload)
+        archive.addfile(target, io.BytesIO(payload))
+
+        link = tarfile.TarInfo("nested/link.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../safe.txt"
+        archive.addfile(link)
+
+    output_path = tmp_path / "extracted"
+    TarExtractor.extract(archive_path, output_path)
+
+    link_path = output_path / "nested" / "link.txt"
+    assert link_path.is_symlink()
+    assert link_path.read_text() == payload.decode()
+
+
 def test_is_zipfile_false_positive(tmpdir):
     # We should have less false positives than zipfile.is_zipfile
     # We do that by checking only the magic number
