@@ -649,6 +649,24 @@ def _check_column_names(column_names: list[str]):
         raise ValueError(f"The table can't have duplicated columns but columns {duplicated_columns} are duplicated.")
 
 
+def _use_numpy_for_indices(indices: Iterable) -> bool:
+    # Avoid NumPy reduction overhead on small inputs and preserve subclass iteration semantics.
+    return (
+        type(indices) is np.ndarray
+        and indices.ndim == 1
+        and len(indices) >= 128
+        and indices.dtype in (np.int32, np.int64)
+    )
+
+
+def _is_contiguous_numpy_array(indices: np.ndarray) -> bool:
+    if int(indices[-1]) - int(indices[0]) != len(indices) - 1:
+        return False
+    # Bound temporary memory and include the difference across each block boundary.
+    step = 65536
+    return all(np.all(np.diff(indices[i : i + step + 1]) == 1) for i in range(0, len(indices) - 1, step))
+
+
 def _check_valid_indices_value(index, size):
     if (index < 0 and index + size < 0) or (index >= size):
         raise IndexError(f"Index {index} out of range for dataset of size {size}.")
@@ -4535,7 +4553,10 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             except StopIteration:
                 # if `indices` is an empty iterable, we return an empty dataset
                 return self._select_contiguous(0, 0, new_fingerprint=new_fingerprint)
-            if start >= 0:
+            if _use_numpy_for_indices(indices) and start >= 0:
+                if _is_contiguous_numpy_array(indices):
+                    return self._select_contiguous(int(start), len(indices), new_fingerprint=new_fingerprint)
+            elif start >= 0:
                 counter_from_start = itertools.count(start=start)
                 if all(i == j for i, j in zip(indices, counter_from_start)):
                     length = next(counter_from_start) - start
@@ -4671,14 +4692,16 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 path=tmp_file.name, writer_batch_size=writer_batch_size, fingerprint=new_fingerprint, unit="indices"
             )
 
-        indices = indices if isinstance(indices, list) else list(indices)
-
         size = len(self)
-        if indices:
+        if _use_numpy_for_indices(indices) and indices.min() >= 0:
+            # Arrow can convert the array directly without boxing each index in Python.
+            _check_valid_indices_value(int(indices.max()), size=size)
+        else:
+            indices = indices if isinstance(indices, list) else list(indices)
+            if not indices:
+                return self._select_contiguous(0, 0, new_fingerprint=new_fingerprint)
             _check_valid_indices_value(int(max(indices)), size=size)
             _check_valid_indices_value(int(min(indices)), size=size)
-        else:
-            return self._select_contiguous(0, 0, new_fingerprint=new_fingerprint)
 
         indices_array = pa.array(indices, type=pa.uint64())
         # Check if we need to convert indices
