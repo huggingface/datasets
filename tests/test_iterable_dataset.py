@@ -3603,6 +3603,26 @@ def test_iterable_dataset_cast_column_after_filter():
     assert [ex["label"] for ex in casted] == [0, 1]
 
 
+def test_iterable_dataset_filter_preserves_json_features():
+    from datasets import ClassLabel, Json
+
+    def rows():
+        for label, args in [
+            ("negative", '"123"'),
+            ("positive", '"true"'),
+            ("positive", '{"v":1}'),
+            ("negative", None),
+        ]:
+            yield {"label": label, "args": args}
+
+    features = Features({"label": Value("string"), "args": Json()})
+    ds = IterableDataset.from_generator(rows, features=features)
+    assert [r["args"] for r in ds.filter(lambda r: True)] == ["123", "true", {"v": 1}, None]
+
+    casted = ds.filter(lambda r: True).cast_column("label", ClassLabel(names=["negative", "positive"]))
+    assert [(r["label"], r["args"]) for r in casted] == [(0, "123"), (1, "true"), (1, {"v": 1}), (0, None)]
+
+
 def test_iterable_dataset_cast():
     ex_iterable = ExamplesIterable(generate_examples_fn, {"label": 10})
     features = Features({"id": Value("int64"), "label": Value("int64")})
