@@ -16,7 +16,7 @@ from datasets.formatting.formatting import (
     PandasArrowExtractor,
     PythonArrowExtractor,
 )
-from datasets.table import InMemoryTable
+from datasets.table import ConcatenationTable, InMemoryTable
 
 from .utils import (
     require_jax,
@@ -773,6 +773,42 @@ class QueryTest(TestCase):
         subtable = query_table(table, slice(n - 1, n), indices=indices)
         assert len(indices.column(0).to_pylist()[n - 1 : n]) == 0
         self.assertTableEqual(subtable, pa_table.slice(0, 0))
+        subtable = query_table(table, slice(None, None, -1), indices=indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in _INDICES[::-1]],
+                    "b": [_COL_B[i] for i in _INDICES[::-1]],
+                    "c": [_COL_C[i] for i in _INDICES[::-1]],
+                }
+            ),
+        )
+        # multi-chunk indices
+        multi_indices = ConcatenationTable.from_tables([indices, indices])
+        expected_multi = _INDICES + _INDICES
+        subtable = query_table(table, slice(1, 3), indices=multi_indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in expected_multi[1:3]],
+                    "b": [_COL_B[i] for i in expected_multi[1:3]],
+                    "c": [_COL_C[i] for i in expected_multi[1:3]],
+                }
+            ),
+        )
+        subtable = query_table(table, slice(None, None, 2), indices=multi_indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in expected_multi[::2]],
+                    "b": [_COL_B[i] for i in expected_multi[::2]],
+                    "c": [_COL_C[i] for i in expected_multi[::2]],
+                }
+            ),
+        )
 
     def test_query_table_range(self):
         pa_table = self._create_dummy_table()
@@ -847,6 +883,12 @@ class QueryTest(TestCase):
             with self.assertRaises(IndexError):
                 np_A[range(n, n + 1)]
             query_table(table, range(n, n + 1))
+        # single-element range with step larger than int64 max
+        subtable = query_table(table, range(0, 10**30, 10**30))
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict({"a": _COL_A[:1], "b": _COL_B[:1], "c": _COL_C[:1]}),
+        )
         # with indices
         indices = InMemoryTable(self._create_dummy_arrow_indices())
         subtable = query_table(table, range(0, 1), indices=indices)
@@ -854,9 +896,40 @@ class QueryTest(TestCase):
             subtable,
             pa.Table.from_pydict({"a": [_COL_A[_INDICES[0]]], "b": [_COL_B[_INDICES[0]]], "c": [_COL_C[_INDICES[0]]]}),
         )
+        subtable = query_table(table, range(-2, 0), indices=indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in _INDICES],
+                    "b": [_COL_B[i] for i in _INDICES],
+                    "c": [_COL_C[i] for i in _INDICES],
+                }
+            ),
+        )
+        subtable = query_table(table, range(len(indices) - 1, -1, -1), indices=indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in _INDICES[::-1]],
+                    "b": [_COL_B[i] for i in _INDICES[::-1]],
+                    "c": [_COL_C[i] for i in _INDICES[::-1]],
+                }
+            ),
+        )
+        subtable = query_table(table, range(0, 10**30, 10**30), indices=indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict({"a": [_COL_A[_INDICES[0]]], "b": [_COL_B[_INDICES[0]]], "c": [_COL_C[_INDICES[0]]]}),
+        )
+        subtable = query_table(table, range(0, 0), indices=indices)
+        self.assertTableEqual(subtable, pa_table.slice(0, 0))
         with self.assertRaises(IndexError):
             assert len(indices) < n
             query_table(table, range(len(indices), len(indices) + 1), indices=indices)
+        with self.assertRaises(IndexError):
+            query_table(table, range(-(len(indices) + 1), 0), indices=indices)
 
     def test_query_table_str(self):
         pa_table = self._create_dummy_table()
@@ -868,6 +941,12 @@ class QueryTest(TestCase):
         indices = InMemoryTable(self._create_dummy_arrow_indices())
         subtable = query_table(table, "a", indices=indices)
         self.assertTableEqual(subtable, pa.Table.from_pydict({"a": [_COL_A[i] for i in _INDICES]}))
+        multi_indices = ConcatenationTable.from_tables([indices, indices])
+        subtable = query_table(table, "a", indices=multi_indices)
+        self.assertTableEqual(subtable, pa.Table.from_pydict({"a": [_COL_A[i] for i in _INDICES + _INDICES]}))
+        empty_indices = InMemoryTable(pa.Table.from_arrays([pa.array([], type=pa.uint64())], names=["indices"]))
+        subtable = query_table(table, "a", indices=empty_indices)
+        self.assertTableEqual(subtable, pa_table.select(["a"]).slice(0, 0))
 
     def test_query_table_iterable(self):
         pa_table = self._create_dummy_table()
@@ -892,12 +971,24 @@ class QueryTest(TestCase):
             subtable,
             pa.Table.from_pydict({"a": np_A[[0, -1, 1]], "b": np_B[[0, -1, 1]], "c": np_C[[0, -1, 1]].tolist()}),
         )
-        # numpy iterable
+        # numpy iterable (including uint64, int32, and empty arrays)
         subtable = query_table(table, np.array([0, -1, 1]))
         self.assertTableEqual(
             subtable,
             pa.Table.from_pydict({"a": np_A[[0, -1, 1]], "b": np_B[[0, -1, 1]], "c": np_C[[0, -1, 1]].tolist()}),
         )
+        subtable = query_table(table, np.array([0, 2], dtype=np.uint64))
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict({"a": np_A[[0, 2]], "b": np_B[[0, 2]], "c": np_C[[0, 2]].tolist()}),
+        )
+        subtable = query_table(table, np.array([0, -1], dtype=np.int32))
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict({"a": np_A[[0, -1]], "b": np_B[[0, -1]], "c": np_C[[0, -1]].tolist()}),
+        )
+        subtable = query_table(table, np.array([], dtype=np.int64))
+        self.assertTableEqual(subtable, pa.Table.from_batches([], schema=pa_table.schema))
         # empty ouput but no errors
         subtable = query_table(table, [])
         assert len(np_A[[]]) == 0
@@ -911,16 +1002,72 @@ class QueryTest(TestCase):
             with self.assertRaises(IndexError):
                 np_A[[-(n + 1)]]
             query_table(table, [-(n + 1)])
-        # with indices
+        with self.assertRaises(IndexError):
+            query_table(table, np.array([n]))
+        with self.assertRaises(IndexError):
+            query_table(table, np.array([-(n + 1)]))
+        # with indices (including negative indices, numpy arrays, empty and multi-chunk indices)
         indices = InMemoryTable(self._create_dummy_arrow_indices())
         subtable = query_table(table, [0], indices=indices)
         self.assertTableEqual(
             subtable,
             pa.Table.from_pydict({"a": [_COL_A[_INDICES[0]]], "b": [_COL_B[_INDICES[0]]], "c": [_COL_C[_INDICES[0]]]}),
         )
+        for neg_key in (
+            [-1],
+            [0, -1, -len(indices)],
+            np.array([-1, 0], dtype=np.int64),
+            np.array([-1], dtype=np.int32),
+        ):
+            subtable = query_table(table, neg_key, indices=indices)
+            expected_rows = [_INDICES[int(i)] for i in neg_key]
+            self.assertTableEqual(
+                subtable,
+                pa.Table.from_pydict(
+                    {
+                        "a": [_COL_A[i] for i in expected_rows],
+                        "b": [_COL_B[i] for i in expected_rows],
+                        "c": [_COL_C[i] for i in expected_rows],
+                    }
+                ),
+            )
+        subtable = query_table(table, np.array([0, 1], dtype=np.uint64), indices=indices)
+        self.assertTableEqual(
+            subtable,
+            pa.Table.from_pydict(
+                {
+                    "a": [_COL_A[i] for i in _INDICES],
+                    "b": [_COL_B[i] for i in _INDICES],
+                    "c": [_COL_C[i] for i in _INDICES],
+                }
+            ),
+        )
+        multi_indices = ConcatenationTable.from_tables([indices, indices])
+        expected_multi = _INDICES + _INDICES
+        for multi_key in ([0, 2, -1], np.array([-4, 1, 3, -1], dtype=np.int64)):
+            subtable = query_table(table, multi_key, indices=multi_indices)
+            expected_rows = [expected_multi[int(i)] for i in multi_key]
+            self.assertTableEqual(
+                subtable,
+                pa.Table.from_pydict(
+                    {
+                        "a": [_COL_A[i] for i in expected_rows],
+                        "b": [_COL_B[i] for i in expected_rows],
+                        "c": [_COL_C[i] for i in expected_rows],
+                    }
+                ),
+            )
+        empty_indices = InMemoryTable(pa.Table.from_arrays([pa.array([], type=pa.uint64())], names=["indices"]))
+        for empty_key in ([], np.array([], dtype=np.int64)):
+            self.assertTableEqual(query_table(table, empty_key, indices=indices), pa_table.slice(0, 0))
+            self.assertTableEqual(query_table(table, empty_key, indices=empty_indices), pa_table.slice(0, 0))
         with self.assertRaises(IndexError):
             assert len(indices) < n
             query_table(table, [len(indices)], indices=indices)
+        with self.assertRaises(IndexError):
+            query_table(table, [-(len(indices) + 1)], indices=indices)
+        with self.assertRaises(IndexError):
+            query_table(table, np.array([-(len(indices) + 1)]), indices=indices)
 
     def test_query_table_indexable_type(self):
         pa_table = self._create_dummy_table()
@@ -958,6 +1105,10 @@ class QueryTest(TestCase):
             query_table(table, [0, "a"])
         with self.assertRaises(TypeError):
             query_table(table, int)
+        with self.assertRaises(TypeError):
+            query_table(table, np.array([[0, 1]]))
+        with self.assertRaises(TypeError):
+            query_table(table, np.array(0))
         with self.assertRaises(TypeError):
 
             def iter_to_inf(start=0):

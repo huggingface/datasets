@@ -14,7 +14,7 @@
 
 import numbers
 import operator
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping, Sized
 from functools import partial
 
 # Lint as: python3
@@ -23,6 +23,7 @@ from typing import Any, Callable, Generic, Optional, TypeVar, Union
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..features import Features
 from ..features.features import _ArrayXDExtensionType, _is_zero_copy_only, decode_nested_example, pandas_types_mapper
@@ -47,6 +48,21 @@ def _raise_bad_key_type(key: Any):
     )
 
 
+def _to_int64_array(key: Iterable) -> np.ndarray:
+    if isinstance(key, range):
+        n = len(key)
+        if n == 0:
+            return np.empty(0, dtype=np.int64)
+        if n == 1:
+            return np.array([key[0]], dtype=np.int64)
+        return np.arange(key.start, key[-1] + (1 if key.step > 0 else -1), key.step, dtype=np.int64)
+    if isinstance(key, np.ndarray) and key.ndim == 1 and np.issubdtype(key.dtype, np.integer):
+        return key.astype(np.int64, copy=False)
+    if isinstance(key, Sized):
+        return np.fromiter(key, np.int64, count=len(key))
+    return np.fromiter(key, np.int64)
+
+
 def _query_table_with_indices_mapping(
     table: Table, key: Union[int, slice, range, str, Iterable], indices: Table
 ) -> pa.Table:
@@ -63,16 +79,23 @@ def _query_table_with_indices_mapping(
         key = range(*key.indices(indices.num_rows))
     if isinstance(key, range):
         if _is_range_contiguous(key) and key.start >= 0:
+            if key.start == key.stop:
+                return table.table.slice(0, 0)
             return _query_table(
-                table, [i.as_py() for i in indices.fast_slice(key.start, key.stop - key.start).column(0)]
+                table,
+                indices.fast_slice(key.start, key.stop - key.start).column(0).to_numpy(zero_copy_only=False),
             )
         else:
             pass  # treat as an iterable
     if isinstance(key, str):
         table = table.select([key])
-        return _query_table(table, indices.column(0).to_pylist())
+        return _query_table(table, indices.column(0).to_numpy(zero_copy_only=False))
     if isinstance(key, Iterable):
-        return _query_table(table, [indices.fast_slice(i, 1).column(0)[0].as_py() for i in key])
+        key = _to_int64_array(key)
+        if len(key) == 0:
+            return table.table.slice(0, 0)
+        mapped_indices = pc.take(indices.column(0), key % indices.num_rows).to_numpy(zero_copy_only=False)
+        return _query_table(table, mapped_indices)
 
     _raise_bad_key_type(key)
 
@@ -93,7 +116,7 @@ def _query_table(table: Table, key: Union[int, slice, range, str, Iterable]) -> 
     if isinstance(key, str):
         return table.table.drop([column for column in table.column_names if column != key])
     if isinstance(key, Iterable):
-        key = np.fromiter(key, np.int64)
+        key = _to_int64_array(key)
         if len(key) == 0:
             return table.table.slice(0, 0)
         # don't use pyarrow.Table.take even for pyarrow >=1.0 (see https://issues.apache.org/jira/browse/ARROW-9773)
@@ -571,8 +594,13 @@ def _check_valid_index_key(key: Union[int, slice, range, Iterable], size: int) -
         pass
     elif isinstance(key, range):
         if len(key) > 0:
-            _check_valid_index_key(max(key), size=size)
-            _check_valid_index_key(min(key), size=size)
+            first, last = key[0], key[-1]
+            _check_valid_index_key(max(first, last), size=size)
+            _check_valid_index_key(min(first, last), size=size)
+    elif isinstance(key, np.ndarray) and key.ndim == 1 and np.issubdtype(key.dtype, np.integer):
+        if len(key) > 0:
+            _check_valid_index_key(int(key.max()), size=size)
+            _check_valid_index_key(int(key.min()), size=size)
     elif isinstance(key, Iterable):
         if len(key) > 0:
             _check_valid_index_key(int(max(key)), size=size)
