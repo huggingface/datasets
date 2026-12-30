@@ -549,3 +549,58 @@ def test_target_options_travel_with_the_url(remote):
     fsspec.register_implementation("slowslow", ListingSlowFS, clobber=True)
     fs = fsspec.open("sharedblockcache::slowslow:///clip.mp4", "rb", slowslow={"latency": 0.123}).fs
     assert fs.target.latency == 0.123
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (-8, None),
+        (0, -4),
+        (None, -4),
+        (-10, -2),
+        (-1000, 4),
+        (0, -1000),
+        (10, 5),
+        (-2, -10),
+    ],
+)
+def test_cat_file_negative_offsets(backend, start, end):
+    cfs = make_cache(backend)
+    for path in ("/small.json", "/file.bin"):
+        reference = backend.data[path]
+        assert cfs.cat_file(path, start=start, end=end) == reference[start:end]
+
+
+def test_readline_long_lines_and_binary_newlines(backend):
+    long_line = b"a" * 100_000 + b"\n"
+    cr_line = b"hello\rworld\r\n"
+    tail_line = b"no-trailing-newline"
+    backend.write("/lines.bin", long_line + cr_line + tail_line)
+    cfs = make_cache(backend)
+
+    with cfs.open("/lines.bin", "rb") as f:
+        assert f.readline() == long_line
+        assert f.readline() == cr_line
+        assert f.readline() == tail_line
+        assert f.readline() == b""
+
+    with cfs.open("/lines.bin", "rb") as f:
+        assert list(f) == [long_line, cr_line, tail_line]
+
+    with cfs.open("/lines.bin", "rb") as f:
+        assert f.readline(0) == b""
+        assert f.tell() == 0
+        assert f.readline(70_000) == long_line[:70_000]
+        assert f.tell() == 70_000
+        assert f.readline(-5) == long_line[70_000:]
+        assert f.readline(None) == cr_line
+
+    with pytest.raises(ValueError, match="closed"):
+        f.readline(0)
+
+
+def test_max_memory_zero_does_not_cache_empty_file(backend):
+    backend.write("/empty.bin", b"")
+    cfs = make_cache(backend, max_memory=0)
+    assert cfs.cat_file("/empty.bin") == b""
+    assert cfs.stats()["cached_blocks"] == 0

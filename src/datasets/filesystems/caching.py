@@ -232,7 +232,7 @@ class SharedBlockCache:
         whole = self._get_whole(file_key)
         if whole is not None:
             return whole
-        if size > self.max_memory:  # would evict everything at once: skip caching
+        if self.max_memory <= 0 or size > self.max_memory:  # disabled or would evict everything at once: skip caching
             return self._read_uncached(0, size, fetch)
         key = (file_key, _WHOLE)
         with self._lock:
@@ -419,8 +419,8 @@ class SharedBlockCache:
 
         Caller holds ``self._lock``.
         """
-        if len(data) > self.max_memory:
-            return  # larger than the whole budget: useless to remember
+        if self.max_memory <= 0 or len(data) > self.max_memory:
+            return  # caching disabled or larger than the whole budget: useless to remember
         previous = self._data.pop(key, None)
         if previous is not None:
             self._nbytes -= len(previous)
@@ -540,14 +540,31 @@ class CachedBlockFile(io.IOBase):
     def writable(self) -> bool:
         return False
 
-    def readline(self, length=-1):
-        chunk = self.read(1 << 16 if length in (-1, None) else int(length))
-        lines = chunk.splitlines(keepends=True)
-        if not lines:
+    def readline(self, length: Optional[int] = -1) -> bytes:
+        self._check_open()
+        limit = -1 if length is None else int(length)
+        if limit == 0 or self._loc >= self.size:
             return b""
-        if len(lines) > 1:
-            self._loc -= sum(len(line) for line in lines[1:])  # give back the excess
-        return lines[0]
+        parts: list[bytes] = []
+        remaining = limit
+        while True:
+            to_read = 1 << 16 if remaining < 0 else min(1 << 16, remaining)
+            chunk = self.read(to_read)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl != -1:
+                self._loc -= len(chunk) - (nl + 1)  # give back the excess after '\n'
+                parts.append(chunk[: nl + 1])
+                break
+            parts.append(chunk)
+            if self._loc >= self.size:
+                break
+            if remaining > 0:
+                remaining -= len(chunk)
+                if remaining <= 0:
+                    break
+        return b"".join(parts)
 
     # ---------------------------------------------------------------- closing
 
@@ -841,7 +858,17 @@ class SharedBlockCacheFileSystem(AbstractFileSystem):
             # big file: cached block by block (the LRU decides what survives) or
             # streamed in chunks if it does not fit the budget at all
             return self.store.read(key, size, 0, None, fetch)
-        return self.store.read(key, size, start or 0, end, fetch)
+        if start is None:
+            start = 0
+        else:
+            start = int(start)
+            if start < 0:
+                start = max(0, size + start)
+        if end is not None:
+            end = int(end)
+            if end < 0:
+                end = max(0, size + end)
+        return self.store.read(key, size, start, end, fetch)
 
     # --------------------------------------------- statistics / maintenance
 
