@@ -966,6 +966,20 @@ def test_json_load_dataset_without_droid_marker_stays_ordinary_json(tmp_path):
             ],
             id="event-log-message",
         ),
+        pytest.param(
+            [
+                {"type": ["Place", "https://example.test/vocab/Library"], "name": "Library"},
+                {"type": ["Place"], "name": "Park"},
+            ],
+            id="list-valued-type",
+        ),
+        pytest.param(
+            [
+                {"type": {"kind": "object", "version": 1}, "name": "Item 1"},
+                {"type": {"kind": "object", "version": 2}, "name": "Item 2"},
+            ],
+            id="struct-valued-type",
+        ),
     ],
 )
 @pytest.mark.parametrize("streaming", [False, True])

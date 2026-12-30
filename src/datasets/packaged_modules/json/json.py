@@ -471,13 +471,16 @@ AGENT_TRACES_MARKER_TYPE_VALUES = {
 
 def has_agent_traces_markers(features: datasets.Features, pa_table: Optional[pa.Table] = None) -> bool:
     type_values: Optional[set[str]] = None
-    if pa_table is not None and "type" in pa_table.column_names:
-        type_values = {v for v in pc.unique(pa_table["type"]).to_pylist() if isinstance(v, str)}
     for marker_name, agent_traces_features_marker in AGENT_TRACES_FEATURES_MARKERS.items():
         if all(feature_marker(features.get(key)) for key, feature_marker in agent_traces_features_marker.items()):
             expected_types = AGENT_TRACES_MARKER_TYPE_VALUES.get(marker_name)
-            if type_values is not None and expected_types is not None and not (type_values & expected_types):
-                continue
+            if pa_table is not None and expected_types is not None and "type" in pa_table.column_names:
+                type_col = pa_table["type"]
+                if pa.types.is_string(type_col.type) or pa.types.is_large_string(type_col.type):
+                    if type_values is None:
+                        type_values = {v for v in pc.unique(type_col).to_pylist() if isinstance(v, str)}
+                    if not (type_values & expected_types):
+                        continue
             return True
     return False
 
