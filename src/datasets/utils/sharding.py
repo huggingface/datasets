@@ -50,7 +50,7 @@ def _split_gen_kwargs(gen_kwargs: dict, max_num_jobs: int) -> list[dict]:
     # Having lists of different sizes makes sharding ambigious, raise an error in this case
     num_shards = _number_of_shards_in_gen_kwargs(gen_kwargs)
     if num_shards == 1:
-        return [dict(gen_kwargs)]
+        return [{key: list(value) if isinstance(value, list) else value for key, value in gen_kwargs.items()}]
     else:
         shard_indices_per_group = _distribute_shards(num_shards=num_shards, max_num_jobs=max_num_jobs)
         return [

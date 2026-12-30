@@ -34,6 +34,13 @@ def test_split_gen_kwargs(gen_kwargs, max_num_jobs, expected):
     assert out == expected
 
 
+def test_split_gen_kwargs_copies_lists():
+    gen_kwargs = {"files": ["local-0"]}
+    out = _split_gen_kwargs(gen_kwargs, max_num_jobs=1)
+    out[0]["files"].pop()
+    assert gen_kwargs["files"] == ["local-0"]
+
+
 @pytest.mark.parametrize(
     "gen_kwargs, expected",
     [
