@@ -359,6 +359,15 @@ class TestJsonDatasetWriter:
         assert [row["a"] for row in rows] == [big, None, 5]
         assert all(isinstance(row["a"], int) for row in rows if row["a"] is not None)
 
+    def test_dataset_to_json_preserves_integers_in_mixed_json_feature(self):
+        event_ids = [2**53 + 1, None, "local"]
+        dataset = Dataset.from_dict({"event_id": event_ids}, features=Features({"event_id": Json()}))
+        with io.BytesIO() as buffer:
+            dataset.to_json(buffer, batch_size=2)
+            buffer.seek(0)
+            rows = load_json_lines(buffer)
+        assert [row["event_id"] for row in rows] == event_ids
+
     @pytest.mark.parametrize("num_proc", [None, 2])
     @pytest.mark.parametrize(
         "orient, lines, batch_size",
