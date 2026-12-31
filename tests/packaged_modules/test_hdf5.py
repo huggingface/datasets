@@ -390,6 +390,22 @@ def test_hdf5_vlen_arrays(hdf5_file_with_vlen_arrays):
     assert mixed_data[3] == [6]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_hdf5_vlen_token_pairs(tmp_path, streaming):
+    path = tmp_path / "pairs.h5"
+    pairs = [[[1, 2], [3]], [[], [4, 5, 6]]]
+    with h5py.File(path, "w") as f:
+        tokens = f.create_dataset("tokens", shape=(2, 2), dtype=h5py.vlen_dtype(np.dtype("int32")))
+        for i, pair in enumerate(pairs):
+            for j, ids in enumerate(pair):
+                tokens[i, j] = ids
+
+    dataset = load_dataset("hdf5", data_files=str(path), split="train", streaming=streaming, batch_size=1)
+
+    assert [row["tokens"] for row in dataset] == pairs
+    assert dataset.features["tokens"] == List(List(Value("int32")), length=2)
+
+
 def test_hdf5_variable_length_strings(hdf5_file_with_variable_length_strings):
     """Test HDF5 loading with variable-length string datasets."""
     dataset = load_dataset("hdf5", data_files=[hdf5_file_with_variable_length_strings], split="train")
