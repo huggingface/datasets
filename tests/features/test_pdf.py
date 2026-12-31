@@ -48,6 +48,28 @@ def test_pdf_feature_decode_example_remote_non_hub_url(shared_datadir, monkeypat
 
 
 @require_pdfplumber
+def test_pdf_feature_decode_example_remote_caching(shared_datadir, monkeypatch):
+    # with caching the remote file is opened through the caching filesystem, e.g. so that a file that many rows
+    # read different parts of (one video, one timestamp per row) is only downloaded once
+    pdf_path = shared_datadir / "test_pdf.pdf"
+    seen_paths = []
+
+    def mock_xopen(path, *args, **kwargs):
+        seen_paths.append(path)
+        return BytesIO(pdf_path.read_bytes())
+
+    monkeypatch.setattr("datasets.features.pdf.xopen", mock_xopen)
+
+    Pdf().decode_example({"path": "https://example.com/a.pdf", "bytes": None}, caching="sharedblockcache")
+    assert seen_paths == ["sharedblockcache::https://example.com/a.pdf"]
+
+    # without caching the path is opened as is
+    seen_paths.clear()
+    Pdf().decode_example({"path": "https://example.com/a.pdf", "bytes": None})
+    assert seen_paths == ["https://example.com/a.pdf"]
+
+
+@require_pdfplumber
 def test_dataset_with_pdf_feature(shared_datadir):
     import pdfplumber
 

@@ -4572,6 +4572,8 @@ def test_decode_num_threads_can_be_reconfigured():
     assert list(ds.decode(num_threads=2)) == expected
     assert list(ds.decode(num_threads=2).decode(num_threads=4)) == expected
     assert list(ds.decode(num_threads=2).decode()) == expected
+    # a reconfiguration from threaded to sequential decoding must keep decoding the examples
+    assert list(ds.decode(num_threads=2).decode(num_threads=0)) == expected
     assert list(ds.decode(num_threads=2).decode(False)) == not_decoded
     assert list(ds.decode(False).decode(num_threads=2)) == expected
 
@@ -4647,6 +4649,60 @@ def test_decode_num_threads_passes_token_per_repo_id():
     ds._token_per_repo_id = {"repo_id": "token"}
     next(iter(ds.decode(num_threads=2)))
     assert TokenRecordingDecodableFeature.seen_token_per_repo_id[0] == {"repo_id": "token"}
+
+
+@dataclass
+class CachingRecordingDecodableFeature:
+    """Decodable feature that records the `caching` value it is decoded with."""
+
+    seen_caching: ClassVar[list] = []
+
+    def __init__(self):
+        self.decode = True
+
+    def decode_example(self, example, token_per_repo_id=None, caching=None):
+        CachingRecordingDecodableFeature.seen_caching.append(caching)
+        return "decoded" if self.decode else example
+
+    def __call__(self):
+        return pa.string()
+
+
+def test_decode_caching_passes_caching_to_decode_example():
+    # files shared by many examples (e.g. one video file read at different timestamps by many rows) are read
+    # through the shared block cache, so each block is downloaded only once
+    CachingRecordingDecodableFeature.seen_caching.clear()
+    features = Features({"i": CachingRecordingDecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    assert next(iter(ds.decode(num_threads=2, caching="sharedblockcache"))) == {"i": "decoded"}
+    assert CachingRecordingDecodableFeature.seen_caching[0] == "sharedblockcache"
+
+
+def test_decode_caching_without_threads_passes_caching_to_decode_example():
+    CachingRecordingDecodableFeature.seen_caching.clear()
+    features = Features({"i": CachingRecordingDecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    assert next(iter(ds.decode(num_threads=0, caching="sharedblockcache"))) == {"i": "decoded"}
+    assert CachingRecordingDecodableFeature.seen_caching[0] == "sharedblockcache"
+
+
+def test_decode_caching_reconfiguration_replaces_the_caching_step():
+    # examples must be decoded exactly once: reconfiguring decoding must drop a previous caching step, threaded or not
+    CachingRecordingDecodableFeature.seen_caching.clear()
+    features = Features({"i": CachingRecordingDecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    ds = ds.decode(num_threads=0, caching="sharedblockcache").decode(num_threads=0)
+    assert [x["i"] for x in ds] == ["decoded"] * 10
+    assert CachingRecordingDecodableFeature.seen_caching == [None] * 10
+
+
+def test_decode_caching_invalid():
+    features = Features({"i": CachingRecordingDecodableFeature()})
+    ds = IterableDataset.from_generator(_gen_decodable_examples, features=features)
+    with pytest.raises(ValueError, match="Unknown caching filesystem"):
+        ds.decode(caching="simplecache")
+    with pytest.raises(ValueError, match="only useful when decoding is enabled"):
+        ds.decode(False, caching="sharedblockcache")
 
 
 ############################

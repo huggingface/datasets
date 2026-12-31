@@ -1311,7 +1311,9 @@ class Json:
                 example_data = ujson_dumps(example_data)
         return example_data
 
-    def decode_example(self, example_data, token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None):
+    def decode_example(
+        self, example_data, token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None, caching=None
+    ):
         if not self.decode:
             raise RuntimeError("Decoding is disabled for this feature. Please use Json(decode=True) instead.")
         if example_data is None:
@@ -1551,7 +1553,12 @@ def encode_nested_example(schema, obj, level=0):
     return obj
 
 
-def decode_nested_example(schema, obj, token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None):
+def decode_nested_example(
+    schema,
+    obj,
+    token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None,
+    caching: Optional[str] = None,
+):
     """Decode a nested example.
     This is used since some features (in particular Audio and Image) have some logic during decoding.
 
@@ -1561,7 +1568,10 @@ def decode_nested_example(schema, obj, token_per_repo_id: Optional[dict[str, Uni
     # Nested structures: we allow dict, list/tuples, sequences
     if isinstance(schema, dict):
         return (
-            {k: decode_nested_example(sub_schema, sub_obj) for k, (sub_schema, sub_obj) in zip_dict(schema, obj)}
+            {
+                k: decode_nested_example(sub_schema, sub_obj, token_per_repo_id=token_per_repo_id, caching=caching)
+                for k, (sub_schema, sub_obj) in zip_dict(schema, obj)
+            }
             if obj is not None
             else None
         )
@@ -1574,8 +1584,8 @@ def decode_nested_example(schema, obj, token_per_repo_id: Optional[dict[str, Uni
                 for first_elmt in obj:
                     if _check_non_null_non_empty_recursive(first_elmt, sub_schema):
                         break
-                if decode_nested_example(sub_schema, first_elmt) != first_elmt:
-                    return [decode_nested_example(sub_schema, o) for o in obj]
+                if decode_nested_example(sub_schema, first_elmt, token_per_repo_id, caching) != first_elmt:
+                    return [decode_nested_example(sub_schema, o, token_per_repo_id, caching) for o in obj]
             return list(obj)
     elif isinstance(schema, (LargeList, List)):
         if obj is None:
@@ -1583,18 +1593,24 @@ def decode_nested_example(schema, obj, token_per_repo_id: Optional[dict[str, Uni
         else:
             sub_schema = schema.feature
             if isinstance(sub_schema, dict):
-                return [decode_nested_example(sub_schema, o) for o in obj]
+                return [decode_nested_example(sub_schema, o, token_per_repo_id, caching) for o in obj]
             if len(obj) > 0:
                 for first_elmt in obj:
                     if _check_non_null_non_empty_recursive(first_elmt, sub_schema):
                         break
-                if decode_nested_example(sub_schema, first_elmt) != first_elmt:
-                    return [decode_nested_example(sub_schema, o) for o in obj]
+                if decode_nested_example(sub_schema, first_elmt, token_per_repo_id, caching) != first_elmt:
+                    return [decode_nested_example(sub_schema, o, token_per_repo_id, caching) for o in obj]
             return list(obj)
     # Object with special decoding:
     elif hasattr(schema, "decode_example") and getattr(schema, "decode", True):
         # we pass the token to read and decode files from private repositories in streaming mode
-        return schema.decode_example(obj, token_per_repo_id=token_per_repo_id) if obj is not None else None
+        if obj is None:
+            return None
+        if caching is not None:
+            # we pass the caching filesystem to read media files shared by many examples through a block cache
+            # (features decoded without `caching` are not required to support it, hence the conditional kwarg)
+            return schema.decode_example(obj, token_per_repo_id=token_per_repo_id, caching=caching)
+        return schema.decode_example(obj, token_per_repo_id=token_per_repo_id)
     return obj
 
 
@@ -2298,7 +2314,12 @@ class Features(dict):
             encoded_batch[key] = [encode_nested_example(self[key], obj, level=1) for obj in column]
         return encoded_batch
 
-    def decode_example(self, example: dict, token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None):
+    def decode_example(
+        self,
+        example: dict,
+        token_per_repo_id: Optional[dict[str, Union[str, bool, None]]] = None,
+        caching: Optional[str] = None,
+    ):
         """Decode example with custom feature decoding.
 
         Args:
@@ -2307,13 +2328,18 @@ class Features(dict):
             token_per_repo_id (`dict`, *optional*):
                 To access and decode audio or image files from private repositories on the Hub, you can pass
                 a dictionary `repo_id (str) -> token (bool or str)`.
+            caching (`str`, *optional*):
+                Remote media files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a file read by several examples is downloaded only once. Local paths are
+                read directly.
 
         Returns:
             `dict[str, Any]`
         """
 
         return {
-            column_name: decode_nested_example(feature, value, token_per_repo_id=token_per_repo_id)
+            column_name: decode_nested_example(feature, value, token_per_repo_id=token_per_repo_id, caching=caching)
             if self._column_requires_decoding[column_name]
             else value
             for column_name, (feature, value) in zip_dict(
