@@ -654,6 +654,43 @@ def _check_valid_indices_value(index, size):
         raise IndexError(f"Index {index} out of range for dataset of size {size}.")
 
 
+def _dummy_value_for_arrow_type(arrow_type: pa.DataType):
+    """Return a placeholder value compatible with `arrow_type` for schema inference."""
+    if isinstance(arrow_type, pa.ExtensionType):
+        arrow_type = arrow_type.storage_type
+    if pa.types.is_dictionary(arrow_type):
+        return _dummy_value_for_arrow_type(arrow_type.value_type)
+    if pa.types.is_boolean(arrow_type):
+        return False
+    if pa.types.is_integer(arrow_type):
+        return 0
+    if pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type):
+        return 0.0
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type) or pa.types.is_string_view(arrow_type):
+        return ""
+    if pa.types.is_fixed_size_binary(arrow_type):
+        return b"\x00" * arrow_type.byte_width
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type) or pa.types.is_binary_view(arrow_type):
+        return b""
+    if pa.types.is_timestamp(arrow_type) or pa.types.is_date(arrow_type) or pa.types.is_time(arrow_type):
+        return 0
+    if pa.types.is_duration(arrow_type):
+        return 0
+    if (
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+    ):
+        size = arrow_type.list_size if pa.types.is_fixed_size_list(arrow_type) else 0
+        return [_dummy_value_for_arrow_type(arrow_type.value_type)] * size
+    if pa.types.is_struct(arrow_type):
+        return {field.name: _dummy_value_for_arrow_type(field.type) for field in arrow_type}
+    if pa.types.is_map(arrow_type):
+        return []
+    return None
+
+
 class NonExistentDatasetError(Exception):
     """Used when we expect the existence of a dataset"""
 
@@ -3300,6 +3337,85 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         cache_file_path = os.path.join(cache_directory, cache_file_name)
         return cache_file_path
 
+    def _dummy_dataset_for_map_schema(self) -> "Dataset":
+        dummy_mapping = {
+            column_name: [_dummy_value_for_arrow_type(self.data.schema.field(column_name).type)]
+            for column_name in self.column_names
+        }
+        dummy_table = InMemoryTable.from_pydict(dummy_mapping, schema=self.data.schema.remove_metadata())
+        return Dataset(dummy_table, info=self.info.copy(), split=self.split)
+
+    def _map_empty_dataset(
+        self,
+        function: Optional[Callable] = None,
+        with_indices: bool = False,
+        with_rank: bool = False,
+        input_columns: Optional[Union[str, list[str]]] = None,
+        batched: bool = False,
+        batch_size: Optional[int] = 1000,
+        remove_columns: Optional[Union[str, list[str]]] = None,
+        writer_batch_size: Optional[int] = 1000,
+        features: Optional[Features] = None,
+        disable_nullable: bool = False,
+        fn_kwargs: Optional[dict] = None,
+        new_fingerprint: Optional[str] = None,
+        desc: Optional[str] = None,
+        try_original_type: Optional[bool] = True,
+        on_mixed_types: Optional[Literal["use_json"]] = "use_json",
+    ) -> "Dataset":
+        """Infer the mapped schema of an empty dataset by mapping a one-row stand-in."""
+        if features is not None:
+            features = _fix_for_backward_compatible_features(features)
+            info = self.info.copy()
+            info.features = features
+            empty_table = InMemoryTable.from_pydict({name: [] for name in features}, schema=features.arrow_schema)
+            mapped = Dataset(empty_table, info=info, split=self.split, fingerprint=new_fingerprint)
+            if remove_columns:
+                if isinstance(remove_columns, str):
+                    remove_columns = [remove_columns]
+                remove_columns = [column for column in remove_columns if column in mapped.column_names]
+                if remove_columns:
+                    mapped = mapped.remove_columns(remove_columns)
+            return mapped
+
+        map_kwargs = {
+            "function": function,
+            "with_indices": with_indices,
+            "with_rank": with_rank,
+            "input_columns": input_columns,
+            "batched": batched,
+            "batch_size": batch_size,
+            "drop_last_batch": False,
+            "remove_columns": remove_columns,
+            "keep_in_memory": True,
+            "load_from_cache_file": False,
+            "writer_batch_size": writer_batch_size,
+            "features": features,
+            "disable_nullable": disable_nullable,
+            "fn_kwargs": fn_kwargs,
+            "num_proc": None,
+            "desc": desc,
+            "try_original_type": try_original_type,
+            "on_mixed_types": on_mixed_types,
+        }
+
+        try:
+            prototype = self._dummy_dataset_for_map_schema()
+        except Exception as error:
+            raise ValueError(
+                "Unable to build a placeholder row to infer the output schema of `map` on an empty dataset. "
+                "Pass `features=` with the mapped schema."
+            ) from error
+
+        mapped_prototype = prototype.map(**map_kwargs)
+
+        return Dataset(
+            mapped_prototype.data.slice(0, 0),
+            info=mapped_prototype.info.copy(),
+            split=self.split,
+            fingerprint=new_fingerprint,
+        )
+
     @transmit_format
     def map(
         self,
@@ -3354,6 +3470,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
                 If the function is asynchronous, then `map` will run your function in parallel.
                 Moreover if your function returns nothing (`None`), then `map` will run your function and return the dataset unchanged.
                 If no function is provided, default to identity function: `lambda x: x`.
+                If the dataset is empty, `map` still infers the output schema: from `features=` when it is
+                provided, otherwise by applying `function` to one placeholder row. The returned dataset stays empty.
             with_indices (`bool`, defaults to `False`):
                 Provide example indices to `function`. Note that in this case the
                 signature of `function` should be `def function(example, idx[, rank]): ...`.
@@ -3455,8 +3573,28 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         if fields != {"rank", "num_proc"}:
             raise ValueError(f"suffix_template must contain exactly the fields 'rank' and 'num_proc', got: {fields}")
 
-        # If the array is empty we do nothing (but we make sure to handle an empty indices mapping and remove the requested columns anyway)
+        # If the array is empty we still infer the mapped schema when a function or output
+        # features are provided. Otherwise adding columns would be skipped, so a split that
+        # `filter` reduced to zero rows would not match the schema of a non-empty split.
         if len(self) == 0:
+            if function is not None or features is not None:
+                return self._map_empty_dataset(
+                    function=function,
+                    with_indices=with_indices,
+                    with_rank=with_rank,
+                    input_columns=input_columns,
+                    batched=batched,
+                    batch_size=batch_size,
+                    remove_columns=remove_columns,
+                    writer_batch_size=writer_batch_size,
+                    features=features,
+                    disable_nullable=disable_nullable,
+                    fn_kwargs=fn_kwargs,
+                    new_fingerprint=new_fingerprint,
+                    desc=desc,
+                    try_original_type=try_original_type,
+                    on_mixed_types=on_mixed_types,
+                )
             if self._indices is not None:  # empty indices mapping
                 self = Dataset(
                     self.data.slice(0, 0),
