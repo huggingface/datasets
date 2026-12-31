@@ -1,6 +1,12 @@
 import os
 import re
+import subprocess
+import sys
+import zipfile
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +17,7 @@ from huggingface_hub.errors import OfflineModeIsEnabled
 
 from datasets.download.download_config import DownloadConfig
 from datasets.utils.file_utils import (
+    _add_retries_to_file_obj_read_method,
     _get_extraction_protocol,
     _prepare_path_and_storage_options,
     _prepare_single_hop_path_and_storage_options,
@@ -18,6 +25,7 @@ from datasets.utils.file_utils import (
     fsspec_get,
     fsspec_head,
     get_from_cache,
+    with_caching,
     xdirname,
     xexists,
     xgetsize,
@@ -28,6 +36,7 @@ from datasets.utils.file_utils import (
     xlistdir,
     xnumpy_load,
     xopen,
+    xpandas_read_csv,
     xPath,
     xrelpath,
     xsplit,
@@ -475,11 +484,53 @@ def test_xsplitext(input_path, expected_path_and_ext):
     assert ext == expected_ext
 
 
+def test_with_caching():
+    assert with_caching("hf://datasets/x/y/video.mp4", None) == "hf://datasets/x/y/video.mp4"
+    assert with_caching("hf://datasets/x/y/video.mp4", "sharedblockcache") == (
+        "sharedblockcache::hf://datasets/x/y/video.mp4"
+    )
+
+
 def test_xopen_local(text_path):
     with xopen(text_path, "r", encoding="utf-8") as f, open(text_path, encoding="utf-8") as expected_file:
         assert list(f) == list(expected_file)
     with xPath(text_path).open("r", encoding="utf-8") as f, open(text_path, encoding="utf-8") as expected_file:
         assert list(f) == list(expected_file)
+
+
+def test_xopen_archive_member_text_kwargs(tmp_path):
+    # encoding, errors and newline must reach the opened file for paths that go through fsspec too
+    archive_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.writestr("latin1.txt", "café\r\n".encode("latin-1"))
+    urlpath = f"zip://latin1.txt::{archive_path}"
+    with xopen(urlpath, "r", encoding="latin-1") as f:
+        assert f.read() == "café\n"
+    with xopen(urlpath, "r", encoding="utf-8", errors="replace") as f:
+        assert f.read() == "caf\ufffd\n"
+    with xopen(urlpath, "r", encoding="latin-1", newline="") as f:
+        assert f.read() == "café\r\n"
+
+
+@pytest.fixture
+def latin1_http_server(tmp_path):
+    (tmp_path / "latin1.txt").write_bytes("café\n".encode("latin-1"))
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_xopen_http_text_kwargs(latin1_http_server):
+    # text mode arguments must not be sent to the HTTP filesystem as storage options
+    pytest.importorskip("aiohttp")
+    with xopen(f"{latin1_http_server}/latin1.txt", "r", encoding="latin-1") as f:
+        assert f.read() == "café\n"
 
 
 @pytest.mark.integration
@@ -488,6 +539,38 @@ def test_xopen_remote():
         assert list(f) == TEST_URL_CONTENT.splitlines(keepends=True)
     with xPath(TEST_URL).open("r", encoding="utf-8") as f:
         assert list(f) == TEST_URL_CONTENT.splitlines(keepends=True)
+
+
+@pytest.mark.integration
+def test_xopen_cached_remote():
+    with xopen("sharedblockcache::" + TEST_URL, "r", encoding="utf-8") as f:
+        assert list(f) == TEST_URL_CONTENT.splitlines(keepends=True)
+    with xPath("sharedblockcache::" + TEST_URL).open("r", encoding="utf-8") as f:
+        assert list(f) == TEST_URL_CONTENT.splitlines(keepends=True)
+
+
+def test_import_datasets_does_not_import_aiohttp():
+    code = "import sys, datasets; assert 'aiohttp' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@patch("datasets.config.STREAMING_READ_RETRY_INTERVAL", 0)
+def test_read_with_retries_retries_aiohttp_client_error():
+    aiohttp = pytest.importorskip("aiohttp")
+
+    class FileObj:
+        num_reads = 0
+
+        def read(self):
+            self.num_reads += 1
+            if self.num_reads == 1:
+                raise aiohttp.ClientPayloadError("disconnected")
+            return b"data"
+
+    file_obj = FileObj()
+    _add_retries_to_file_obj_read_method(file_obj)
+    assert file_obj.read() == b"data"
+    assert file_obj.num_reads == 2
 
 
 @pytest.mark.parametrize(
@@ -954,3 +1037,42 @@ def test_xnumpy_load(tmp_path):
     with xnumpy_load(npz_path) as f:
         x = f["x"]
     assert np.array_equal(x, expected_x)
+
+
+@pytest.mark.parametrize("read_csv_kwargs", [{}, {"iterator": True}, {"chunksize": 2}])
+def test_xpandas_read_csv_closes_file(tmp_path, read_csv_kwargs):
+    csv_path = tmp_path / "data.csv"
+    csv_path.write_text("a,b\n1,2\n3,4\n5,6\n")
+    opened = []
+
+    def recording_xopen(*args, **kwargs):
+        f = xopen(*args, **kwargs)
+        opened.append(f)
+        return f
+
+    with patch("datasets.utils.file_utils.xopen", recording_xopen):
+        out = xpandas_read_csv(str(csv_path), **read_csv_kwargs)
+        if read_csv_kwargs:
+            assert sum(len(df) for df in out) == 3
+        else:
+            assert len(out) == 3
+    assert len(opened) == 1
+    assert opened[0].closed
+
+
+def test_xpandas_read_csv_closes_file_on_reader_close(tmp_path):
+    csv_path = tmp_path / "data.csv"
+    csv_path.write_text("a,b\n1,2\n3,4\n5,6\n")
+    opened = []
+
+    def recording_xopen(*args, **kwargs):
+        f = xopen(*args, **kwargs)
+        opened.append(f)
+        return f
+
+    with patch("datasets.utils.file_utils.xopen", recording_xopen):
+        reader = xpandas_read_csv(str(csv_path), chunksize=1)
+        next(reader)
+        assert not opened[0].closed
+        reader.close()
+    assert opened[0].closed
