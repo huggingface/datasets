@@ -12,7 +12,7 @@ import pytest
 
 from datasets import config
 from datasets.arrow_writer import ArrowWriter, OptimizedTypedSequence, ParquetWriter, TypedSequence
-from datasets.features import Array2D, ClassLabel, Features, Image, List, Value
+from datasets.features import Array2D, ClassLabel, Features, Image, Json, List, Value
 from datasets.features.features import Array2DExtensionType, cast_to_python_objects
 
 from .utils import require_pil
@@ -201,6 +201,41 @@ def test_write_row(fields, writer_batch_size):
         fields = {"col_1": pa.string(), "col_2": pa.int64()}
     assert writer._schema == pa.schema(fields, metadata=writer._schema.metadata)
     _check_output(output.getvalue(), expected_num_chunks=num_examples if writer_batch_size == 1 else 1)
+
+
+def test_write_batch_combines_chunks_before_cast():
+    features = Features({"label": ClassLabel(names=["neg", "pos"]), "tokens": List(Value("string"))})
+    data = {"label": [1, None, 0, -1], "tokens": [["a", None], None, ["b"], []]}
+    batch = {
+        field.name: pa.chunked_array([[item] for item in data[field.name]], type=field.type)
+        for field in features.arrow_schema
+    }
+    output = pa.BufferOutputStream()
+    with patch.object(ClassLabel, "cast_storage", autospec=True, side_effect=ClassLabel.cast_storage) as cast_storage:
+        with ArrowWriter(stream=output, features=features) as writer:
+            writer.write_batch(batch)
+            writer.finalize()
+    cast_storage.assert_called_once()
+    table = pa.ipc.open_stream(output.getvalue()).read_all()
+    assert table.schema.equals(features.arrow_schema, check_metadata=True)
+    assert table.to_pydict() == data
+
+
+def test_write_batch_chunked_class_label_validation():
+    features = Features({"label": ClassLabel(names=["neg", "pos"])})
+    with ArrowWriter(stream=pa.BufferOutputStream(), features=features) as writer:
+        with pytest.raises(ValueError, match="Class label 2 greater than configured num_classes 2"):
+            writer.write_batch({"label": pa.chunked_array([[0], [2], [3]])})
+
+
+def test_write_batch_chunked_json_checks_every_chunk():
+    features = Features({"col": Json()})
+    output = pa.BufferOutputStream()
+    with ArrowWriter(stream=output, features=features) as writer:
+        writer.write_batch({"col": pa.chunked_array([["{}"] * 5, ["not json"]], type=pa.json_())})
+        writer.finalize()
+    table = pa.ipc.open_stream(output.getvalue()).read_all()
+    assert table["col"].to_pylist() == ["{}"] * 5 + ['"not json"']
 
 
 def test_write_batch_null_column_stays_null():
