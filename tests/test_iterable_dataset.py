@@ -3381,6 +3381,8 @@ def test_iterable_dataset_rename_and_remove_columns_dont_reencode_images(source,
 
         ds = IterableDataset.from_generator(gen, features=features)
     ds = transform(ds)
+    # the arrow-backed dataset keeps its Arrow path, which must pass the bytes through as well
+    assert (ds._ex_iterable.iter_arrow is not None) == (source == "arrow")
     expected_pixels = np.asarray(PIL.Image.open(BytesIO(jpeg_bytes)))
     examples = list(ds)
     assert len(examples) == 2
@@ -3443,11 +3445,73 @@ def test_iterable_dataset_rename_and_remove_columns_of_sources_with_different_co
     ds1 = Dataset.from_dict({"a": [1, 3], "b": ["x", "y"]}).to_iterable_dataset()
     ds2 = Dataset.from_dict({"a": [2, 4]}).to_iterable_dataset()
     ds = concatenate_datasets([ds1, ds2])
-    assert list(ds.remove_columns("a").batch(4)) == [{"b": ["x", "y", None, None]}]
+    removed = ds.remove_columns("a")
+    assert list(removed.batch(4)) == [{"b": ["x", "y", None, None]}]
     renamed = ds.rename_column("b", "c")
     assert list(renamed.iter(batch_size=4)) == [{"a": [1, 3, 2, 4], "c": ["x", "y", None, None]}]
     assert len(list(renamed.shuffle(seed=0, buffer_size=10))) == 4
     assert len(list(renamed.map(lambda batch: batch, batched=True, batch_size=4))) == 4
+    # on the Arrow path, the tables are cast to the dataset features first, so they can be batched together
+    assert renamed._ex_iterable.iter_arrow is not None
+    assert [table.to_pydict() for table in renamed.with_format("arrow").iter(batch_size=4)] == [
+        {"a": [1, 3, 2, 4], "c": ["x", "y", None, None]}
+    ]
+    assert [table.to_pydict() for table in removed.with_format("arrow").iter(batch_size=4)] == [
+        {"b": ["x", "y", None, None]}
+    ]
+
+
+def test_iterable_dataset_rename_and_remove_columns_iter_arrow():
+    ds = Dataset.from_dict({"a": [1, 2, 3], "b": ["x", "y", "z"], "c": [0.5, 1.5, 2.5]}).to_iterable_dataset()
+    renamed = ds.rename_columns({"b": "d"})
+    removed = ds.remove_columns(["a", "c"])
+    assert renamed._ex_iterable.iter_arrow is not None
+    assert removed._ex_iterable.iter_arrow is not None
+    renamed_table = pa.concat_tables(list(renamed.with_format("arrow").iter(batch_size=2)))
+    assert renamed_table.column_names == ["a", "d", "c"]
+    assert renamed_table.to_pydict() == {"a": [1, 2, 3], "d": ["x", "y", "z"], "c": [0.5, 1.5, 2.5]}
+    removed_table = pa.concat_tables(list(removed.with_format("arrow").iter(batch_size=2)))
+    assert removed_table.to_pydict() == {"b": ["x", "y", "z"]}
+    # without the dataset features there is no schema to cast the tables to, so only the Python path is used
+    no_features = IterableDataset(ds._ex_iterable)
+    assert no_features.features is None
+    assert no_features.rename_columns({"b": "d"})._ex_iterable.iter_arrow is None
+    assert no_features.remove_columns("a")._ex_iterable.iter_arrow is None
+    assert list(no_features.rename_columns({"b": "d"})) == list(renamed)
+    # the features stay in the schema metadata, which e.g. to_parquet() reads them from
+    features = Features({"label": ClassLabel(names=["neg", "pos"]), "text": Value("string")})
+    ds = Dataset.from_dict({"label": [0, 1], "text": ["a", "b"]}, features=features).to_iterable_dataset()
+    for transformed in (ds.rename_column("label", "sentiment"), ds.remove_columns("text")):
+        table = pa.concat_tables(list(transformed.with_format("arrow").iter(batch_size=2)))
+        assert Features.from_arrow_schema(table.schema) == transformed.features
+    # resuming from a state dict works on the Arrow path too
+    ds = Dataset.from_dict({"a": list(range(6)), "b": [0] * 6}).to_iterable_dataset(num_shards=2)
+    ds = ds.rename_column("a", "c").remove_columns("b").with_format("arrow")
+    iterator = iter(ds)
+    next(iterator)
+    state_dict = ds.state_dict()
+    remaining = [table.to_pydict() for table in iterator]
+    assert remaining == [{"c": [i]} for i in range(1, 6)]
+    ds.load_state_dict(state_dict)
+    assert [table.to_pydict() for table in ds] == remaining
+
+
+@require_torch
+def test_iterable_dataset_rename_and_remove_columns_with_torch_format():
+    import torch
+
+    from datasets.features import Array2D
+
+    array = np.arange(12, dtype="float32").reshape(2, 2, 3)
+    features = Features({"x": Array2D((2, 3), "float32"), "extra": Value("int64")})
+    ds = Dataset.from_dict({"x": array, "extra": [0, 1]}, features=features).to_iterable_dataset()
+    ds = ds.with_format("torch")
+    for transformed in (ds.remove_columns("extra"), ds.rename_column("extra", "other")):
+        # the torch formatter gets Arrow tables, so each array is converted at once
+        assert transformed._ex_iterable.iter_arrow is not None
+        examples = list(transformed)
+        torch.testing.assert_close(torch.stack([example["x"] for example in examples]), torch.from_numpy(array))
+    assert [example["other"].item() for example in ds.rename_column("extra", "other")] == [0, 1]
 
 
 def test_iterable_dataset_select_columns(dataset_with_several_columns: IterableDataset):

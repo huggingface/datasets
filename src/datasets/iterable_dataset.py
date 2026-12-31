@@ -721,6 +721,20 @@ class SelectColumnsIterable(_BaseExamplesIterable):
         return self.ex_iterable.num_shards
 
 
+def _add_missing_columns_and_cast(pa_table: pa.Table, features: Features, schema: pa.Schema) -> pa.Table:
+    """Add the feature columns that the table doesn't have as nulls, then cast the table to the features.
+
+    The tables of concatenated datasets with different columns then have the same schema and can be batched together.
+    """
+    column_names = set(pa_table.column_names)
+    for column_name in features:
+        if column_name not in column_names:
+            pa_table = pa_table.append_column(column_name, pa.nulls(len(pa_table)))
+    if pa_table.schema != schema:
+        pa_table = cast_table_to_features(pa_table, features)
+    return pa_table
+
+
 class RenameColumnsIterable(_BaseExamplesIterable):
     """Rename columns without decoding the examples.
 
@@ -729,10 +743,9 @@ class RenameColumnsIterable(_BaseExamplesIterable):
     keeps a later `cast_column()` working on examples that were already decoded upstream.
 
     If `input_features` (the dataset features before renaming) is passed, the columns an example doesn't have are
-    added as None before renaming, as when the dataset features are applied.
-
-    Like the `map()` it replaces, it yields Python examples and has no `iter_arrow`: the Arrow tables of concatenated
-    datasets with different columns can't be batched together yet.
+    added as None before renaming, as when the dataset features are applied. It also enables `iter_arrow` when the
+    wrapped iterable has one: each table gets the missing columns as nulls and is cast to `input_features` before
+    renaming, so the tables of concatenated datasets with different columns have the same schema.
     """
 
     def __init__(
@@ -745,6 +758,11 @@ class RenameColumnsIterable(_BaseExamplesIterable):
         self.ex_iterable = ex_iterable
         self.column_mapping = column_mapping
         self.input_features = input_features
+
+    @property
+    def iter_arrow(self):
+        if self.input_features is not None and self.ex_iterable.iter_arrow:
+            return self._iter_arrow
 
     def _init_state_dict(self) -> dict:
         self._state_dict = self.ex_iterable._init_state_dict()
@@ -759,6 +777,17 @@ class RenameColumnsIterable(_BaseExamplesIterable):
             renamed_columns = _rename_columns_fn(example, self.column_mapping)
             other_columns = {col: value for col, value in example.items() if col not in self.column_mapping}
             yield key, {**other_columns, **renamed_columns}
+
+    def _iter_arrow(self) -> Iterator[tuple[Key, pa.Table]]:
+        schema = self.input_features.arrow_schema
+        # `pa.Table.rename_columns` drops the schema metadata, which holds the features: put back the renamed ones
+        renamed_features = Features(
+            {self.column_mapping.get(col, col): feature for col, feature in self.input_features.items()}
+        )
+        metadata = renamed_features.arrow_schema.metadata
+        for key, pa_table in self.ex_iterable.iter_arrow():
+            pa_table = _add_missing_columns_and_cast(pa_table, self.input_features, schema)
+            yield key, _rename_columns_fn(pa_table, self.column_mapping).replace_schema_metadata(metadata)
 
     def shuffle_data_sources(self, generator: np.random.Generator) -> "RenameColumnsIterable":
         return RenameColumnsIterable(
@@ -783,14 +812,27 @@ class RenameColumnsIterable(_BaseExamplesIterable):
 class RemoveColumnsIterable(_BaseExamplesIterable):
     """Remove columns without decoding the examples.
 
-    Like `RenameColumnsIterable`, the other values are passed through as they are, the output isn't marked as typed
-    and it yields Python examples. Columns that are not in an example are ignored.
+    Like `RenameColumnsIterable`, the other values are passed through as they are and the output isn't marked as
+    typed. Columns that are not in an example are ignored. If `input_features` (the dataset features before removing)
+    is passed, it also has an `iter_arrow`, which casts the tables to `input_features` first like
+    `RenameColumnsIterable`.
     """
 
-    def __init__(self, ex_iterable: _BaseExamplesIterable, column_names: list[str]):
+    def __init__(
+        self,
+        ex_iterable: _BaseExamplesIterable,
+        column_names: list[str],
+        input_features: Optional[Features] = None,
+    ):
         super().__init__()
         self.ex_iterable = ex_iterable
         self.column_names = column_names
+        self.input_features = input_features
+
+    @property
+    def iter_arrow(self):
+        if self.input_features is not None and self.ex_iterable.iter_arrow:
+            return self._iter_arrow
 
     def _init_state_dict(self) -> dict:
         self._state_dict = self.ex_iterable._init_state_dict()
@@ -801,16 +843,26 @@ class RemoveColumnsIterable(_BaseExamplesIterable):
         for key, example in self.ex_iterable:
             yield key, {col: value for col, value in example.items() if col not in column_names}
 
+    def _iter_arrow(self) -> Iterator[tuple[Key, pa.Table]]:
+        schema = self.input_features.arrow_schema
+        for key, pa_table in self.ex_iterable.iter_arrow():
+            pa_table = _add_missing_columns_and_cast(pa_table, self.input_features, schema)
+            yield key, pa_table.drop_columns([col for col in self.column_names if col in pa_table.column_names])
+
     def shuffle_data_sources(self, generator: np.random.Generator) -> "RemoveColumnsIterable":
-        return RemoveColumnsIterable(self.ex_iterable.shuffle_data_sources(generator), self.column_names)
+        return RemoveColumnsIterable(
+            self.ex_iterable.shuffle_data_sources(generator), self.column_names, self.input_features
+        )
 
     def shard_data_sources(self, num_shards: int, index: int, contiguous=True) -> "RemoveColumnsIterable":
         return RemoveColumnsIterable(
-            self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous), self.column_names
+            self.ex_iterable.shard_data_sources(num_shards, index, contiguous=contiguous),
+            self.column_names,
+            self.input_features,
         )
 
     def reshard_data_sources(self) -> "RemoveColumnsIterable":
-        return RemoveColumnsIterable(self.ex_iterable.reshard_data_sources(), self.column_names)
+        return RemoveColumnsIterable(self.ex_iterable.reshard_data_sources(), self.column_names, self.input_features)
 
     @property
     def num_shards(self) -> int:
@@ -4501,7 +4553,7 @@ class IterableDataset(DatasetInfoMixin):
             )
         # Like `rename_columns`, don't decode and re-encode the examples with `map()` to remove columns.
         return IterableDataset(
-            ex_iterable=RemoveColumnsIterable(self._ex_iterable, column_names),
+            ex_iterable=RemoveColumnsIterable(self._ex_iterable, column_names, input_features=self._info.features),
             info=info,
             split=self._split,
             formatting=self._formatting,
