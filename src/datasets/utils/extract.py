@@ -121,6 +121,8 @@ class TarExtractor(BaseExtractor):
         for finfo in members:
             if badpath(finfo.name, base):
                 logger.error(f"Extraction of {finfo.name} is blocked (illegal path)")
+            elif finfo.isdev():
+                logger.error(f"Extraction of {finfo.name} is blocked (special file)")
             elif finfo.issym() and badlink(finfo, base):
                 logger.error(f"Extraction of {finfo.name} is blocked: Symlink to {finfo.linkname}")
             elif finfo.islnk() and badlink(finfo, base):
