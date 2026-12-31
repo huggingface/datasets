@@ -284,7 +284,7 @@ mesh = init_device_mesh("cuda", (2, 2, 2), mesh_dim_names=("dp_replicate", "fsdp
 dp_replicate_mesh, fsdp_mesh = mesh["dp_replicate"], mesh["fsdp"]
 
 dp_size = dp_replicate_mesh.size() * fsdp_mesh.size()
-dp_rank = dp_replicate_mesh.get_local_rank() * shard.size() + fsdp_mesh.get_local_rank()
+dp_rank = dp_replicate_mesh.get_local_rank() * fsdp_mesh.size() + fsdp_mesh.get_local_rank()
 
 ds = split_dataset_by_node(ds, rank=dp_rank, world_size=dp_size)
 ```
