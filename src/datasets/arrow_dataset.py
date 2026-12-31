@@ -88,7 +88,7 @@ from .data_files import (
     sanitize_patterns,
 )
 from .download.streaming_download_manager import xgetsize
-from .features import ClassLabel, Features, List, Value
+from .features import ClassLabel, Features, LargeList, List, Value
 from .features.features import (
     FeatureType,
     _align_features,
@@ -6781,10 +6781,12 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         label_feature = self._info.features[label_column]
         if not (
             isinstance(label_feature, ClassLabel)
-            or (isinstance(label_feature, Sequence) and isinstance(label_feature.feature, ClassLabel))
+            or (isinstance(label_feature, (List, LargeList)) and isinstance(label_feature.feature, ClassLabel))
         ):
             raise ValueError(
-                f"Aligning labels with a mapping is only supported for {ClassLabel.__name__} column or {Sequence.__name__} column with the inner type {ClassLabel.__name__}, and column {label_feature} is of type {type(label_feature).__name__}."
+                f"Aligning labels with a mapping is only supported for {ClassLabel.__name__} column or "
+                f"{List.__name__}/{LargeList.__name__} column with the inner type {ClassLabel.__name__}, "
+                f"and column {label_feature} is of type {type(label_feature).__name__}."
             )
 
         # Sort input mapping by ID value to ensure the label names are aligned
@@ -6796,37 +6798,34 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
             label_feature.int2str if isinstance(label_feature, ClassLabel) else label_feature.feature.int2str
         )
 
+        def _align_label_id(label_id):
+            if label_id is None or label_id == -1:
+                return label_id
+            return label2id[int2str_function(label_id).lower()]
+
         if isinstance(label_feature, ClassLabel):
 
             def process_label_ids(batch):
-                dset_label_names = [
-                    int2str_function(label_id).lower() if label_id is not None else None
-                    for label_id in batch[label_column]
-                ]
-                batch[label_column] = [
-                    label2id[label_name] if label_name is not None else None for label_name in dset_label_names
-                ]
+                batch[label_column] = [_align_label_id(label_id) for label_id in batch[label_column]]
                 return batch
 
         else:
 
             def process_label_ids(batch):
-                dset_label_names = [
-                    [int2str_function(label_id).lower() if label_id is not None else None for label_id in seq]
-                    for seq in batch[label_column]
-                ]
                 batch[label_column] = [
-                    [label2id[label_name] if label_name is not None else None for label_name in seq]
-                    for seq in dset_label_names
+                    [_align_label_id(label_id) for label_id in seq] if seq is not None else None
+                    for seq in batch[label_column]
                 ]
                 return batch
 
         features = self.features
-        features[label_column] = (
-            ClassLabel(num_classes=len(label_names), names=label_names)
-            if isinstance(label_feature, ClassLabel)
-            else List(ClassLabel(num_classes=len(label_names), names=label_names))
-        )
+        new_class_label = ClassLabel(num_classes=len(label_names), names=label_names)
+        if isinstance(label_feature, ClassLabel):
+            features[label_column] = new_class_label
+        elif isinstance(label_feature, LargeList):
+            features[label_column] = LargeList(new_class_label)
+        else:
+            features[label_column] = List(new_class_label, length=label_feature.length)
         return self.map(process_label_ids, features=features, batched=True, desc="Aligning the labels")
 
 
