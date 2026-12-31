@@ -2242,6 +2242,7 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         """Return a list of the unique elements in a column.
 
         This is implemented in the low-level backend and as such, very fast.
+        For a `Json` column, uniqueness is based on the stored JSON strings before decoding.
 
         Args:
             column (`str`):
@@ -2267,7 +2268,12 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         else:
             dataset = self
 
-        return dataset._data.column(column).unique().to_pylist()
+        values = dataset._data.column(column)
+        if isinstance(values.type, pa.JsonType):
+            # Arrow's unique kernel supports the underlying strings but not the JSON extension type.
+            unique_values = values.cast(values.type.storage_type).unique().to_pylist()
+            return dataset.features.decode_column(unique_values, column)
+        return values.unique().to_pylist()
 
     def class_encode_column(self, column: str, include_nulls: bool = False) -> "Dataset":
         """Casts the given column as [`~datasets.features.ClassLabel`] and updates the table.
