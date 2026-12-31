@@ -26,7 +26,7 @@ import types
 import warnings
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import fields, is_dataclass
 from operator import methodcaller
 from queue import Empty, Queue
@@ -81,7 +81,7 @@ def size_str(size_in_bytes):
         size_in_bytes: `int` or `None`, the size, in bytes, that we want to
             format as a human-readable size string.
     """
-    if not size_in_bytes:
+    if size_in_bytes is None:
         return "Unknown size"
 
     _NAME_LIST = [("PiB", 2**50), ("TiB", 2**40), ("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)]
@@ -233,12 +233,16 @@ def asdict(obj):
 @contextmanager
 def temporary_assignment(obj, attr, value):
     """Temporarily assign obj.attr to value."""
-    original = getattr(obj, attr, None)
+    missing = object()
+    original = getattr(obj, attr, missing)
     setattr(obj, attr, value)
     try:
         yield
     finally:
-        setattr(obj, attr, original)
+        if original is missing:
+            with suppress(AttributeError): delattr(obj, attr)
+        else:
+            setattr(obj, attr, original)
 
 
 @contextmanager
