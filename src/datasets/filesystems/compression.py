@@ -67,7 +67,7 @@ class BaseCompressedFileFileSystem(AbstractArchiveFileSystem):
             self.dir_cache = {f["name"]: f}
 
     def cat(self, path: str):
-        with self._open_with_fsspec().open() as f:
+        with self._open_with_fsspec() as f:
             return f.read()
 
     def _open(
@@ -82,7 +82,14 @@ class BaseCompressedFileFileSystem(AbstractArchiveFileSystem):
         path = self._strip_protocol(path)
         if mode != "rb":
             raise ValueError(f"Tried to read with mode {mode} on file {self.fo} opened with mode 'rb'")
-        return self._open_with_fsspec().open()
+        from ..utils.file_utils import _OverridableIOWrapper
+
+        # Closing a decompressor such as GzipFile leaves its source open.
+        # Let fsspec's OpenFile close all layers of this particular stream.
+        open_file = self._open_with_fsspec()
+        reader = _OverridableIOWrapper(open_file.open())
+        reader.close = open_file.close
+        return reader
 
 
 class Bz2FileSystem(BaseCompressedFileFileSystem):
