@@ -1,7 +1,9 @@
+import json
 import os
 
 import pytest
 import yaml
+from huggingface_hub import DatasetCard
 
 from datasets.features.features import Features, Value
 from datasets.info import DatasetInfo, DatasetInfosDict
@@ -176,3 +178,58 @@ def test_dataset_info_from_dict_with_large_list():
     }
     dataset_info = DatasetInfo.from_dict(dataset_info_dict)
     assert asdict(dataset_info) == dataset_info_dict
+
+
+def test_dataset_infos_dict_write_to_directory_overwrite(tmp_path):
+    readme_path = tmp_path / "README.md"
+    readme_path.write_text(
+        "---\n"
+        "license: mit\n"
+        "dataset_info:\n"
+        "- config_name: stale\n"
+        "  dataset_size: 10\n"
+        "- config_name: shared\n"
+        "  dataset_size: 20\n"
+        "---\n\n"
+        "# Dataset Card\n\n"
+        "Body text.\n",
+        encoding="utf-8",
+    )
+    infos_json_path = tmp_path / "dataset_infos.json"
+    infos_json_path.write_text(
+        json.dumps({"stale": {"dataset_size": 10}, "shared": {"dataset_size": 20}}),
+        encoding="utf-8",
+    )
+
+    DatasetInfosDict(
+        {"shared": DatasetInfo(dataset_size=99), "fresh": DatasetInfo(dataset_size=123)}
+    ).write_to_directory(str(tmp_path), overwrite=True)
+
+    reloaded = DatasetInfosDict.from_directory(str(tmp_path))
+    assert set(reloaded.keys()) == {"shared", "fresh"}
+    assert reloaded["shared"].dataset_size == 99
+    assert reloaded["fresh"].dataset_size == 123
+
+    json_data = json.loads(infos_json_path.read_text(encoding="utf-8"))
+    assert set(json_data.keys()) == {"shared", "fresh"}
+
+    card = DatasetCard.load(readme_path)
+    assert card.data["license"] == "mit"
+    assert "Body text." in card.content
+
+    DatasetInfosDict().write_to_directory(str(tmp_path), overwrite=True)
+    assert DatasetInfosDict.from_directory(str(tmp_path)) == {}
+    cleared_card = DatasetCard.load(readme_path)
+    assert "dataset_info" not in cleared_card.data
+    assert cleared_card.data["license"] == "mit"
+    assert "Body text." in cleared_card.content
+
+
+def test_dataset_infos_dict_write_to_directory_merge(tmp_path):
+    DatasetInfosDict({"first": DatasetInfo(dataset_size=10)}).write_to_directory(str(tmp_path))
+    DatasetInfosDict({"second": DatasetInfo(dataset_size=20)}).write_to_directory(str(tmp_path), overwrite=False)
+
+    reloaded = DatasetInfosDict.from_directory(str(tmp_path))
+    assert set(reloaded.keys()) == {"first", "second"}
+    assert reloaded["first"].dataset_size == 10
+    assert reloaded["second"].dataset_size == 20
