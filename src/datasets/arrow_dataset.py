@@ -8090,7 +8090,9 @@ def _interleave_map_style_datasets(
         # all_exhausted_without_replacement: each sample appears exactly once, so
         # an exhausted source is skipped rather than wrapped -- the output length
         # is not simply the draw count, so keep the explicit per-example loop.
-        is_exhausted = np.full(len(lengths), False)
+        active_sources = set(range(len(lengths)))
+        # Keep selection indices as Python ints so fingerprinting doesn't pickle a NumPy scalar per row.
+        offsets = offsets.tolist()
 
         def iter_random_indices():
             """Get an infinite iterator that randomly samples the index of the source to pick examples from."""
@@ -8101,19 +8103,15 @@ def _interleave_map_style_datasets(
         current_index = [0] * len(datasets)
         indices = []
         for source_idx in iter_random_indices():
-            # Stop as soon as every dataset has run out of examples (np.all).
-            if np.all(is_exhausted):
+            if not active_sources:
                 break
+            if source_idx not in active_sources:
+                continue
 
-            # Add the example at the current index of the source_idx-th dataset,
-            # unless that source is already exhausted (no oversampling).
-            if not is_exhausted[source_idx]:
-                indices.append(current_index[source_idx] + offsets[source_idx])
-                current_index[source_idx] += 1
-
-            # Mark exhaustion; do not reset the index (no replacement).
+            indices.append(current_index[source_idx] + offsets[source_idx])
+            current_index[source_idx] += 1
             if current_index[source_idx] >= lengths[source_idx]:
-                is_exhausted[source_idx] = True
+                active_sources.remove(source_idx)
 
     return concatenated_datasets.select(indices, **kwargs)
 

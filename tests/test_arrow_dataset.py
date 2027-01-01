@@ -4020,6 +4020,18 @@ def test_interleave_datasets_probabilities():
     )
 
 
+def test_interleave_datasets_probabilities_without_replacement():
+    sources = [Dataset.from_dict({"a": list(range(start, end))}) for start, end in [(0, 3), (3, 7), (7, 10)]]
+    dataset = interleave_datasets(
+        sources, probabilities=[0.3, 0.5, 0.2], seed=42, stopping_strategy="all_exhausted_without_replacement"
+    )
+
+    # Exhausted sources are skipped. Fingerprint the selection like a list of Python indices.
+    expected = [3, 4, 7, 5, 0, 8, 6, 1, 9, 2]
+    assert list(dataset["a"]) == expected
+    assert dataset._fingerprint == concatenate_datasets(sources).select(expected)._fingerprint
+
+
 def test_interleave_datasets_oversampling_strategy():
     d1 = Dataset.from_dict({"a": [0, 1, 2]})
     d2 = Dataset.from_dict({"a": [10, 11, 12, 13]})
