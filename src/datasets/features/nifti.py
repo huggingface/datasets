@@ -37,15 +37,11 @@ if config.NIBABEL_AVAILABLE:
             self.nifti_image = nifti_image
 
         def _repr_html_(self):
-            from ipyniivue import NiiVue, ShowRender, SliceType, Volume
+            from ipyniivue import NiiVue, ShowRender
             from IPython.display import display
 
             bytes_ = self.nifti_image.to_bytes()
-            nv = NiiVue()
-            nv.set_slice_type(SliceType.MULTIPLANAR)
-            nv.opts.multiplanar_show_render = ShowRender.ALWAYS
-            nv.opts.show_3d_crosshair = True
-            nv.opts.multiplanar_force_render = True
+            nv = NiiVue(height=300, show_render=ShowRender.ALWAYS)
             name = None
             if hasattr(self.nifti_image, "file_map"):
                 if (
@@ -55,8 +51,7 @@ if config.NIBABEL_AVAILABLE:
                     name = self.nifti_image.file_map["image"].filename
             if name is None:
                 name = "volume.nii.gz"
-            volume = Volume(name=name, data=bytes_)
-            nv.load_volumes([volume])
+            nv.add_volume_from_bytes(name, bytes_)
             display(nv)
 
 

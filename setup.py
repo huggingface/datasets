@@ -223,7 +223,7 @@ PDFS_REQUIRE = ["pdfplumber>=0.11.4"]
 
 BIO_REQUIRE = ["biopython>=1.80"]
 
-NIBABEL_REQUIRE = ["nibabel>=5.3.2", "ipyniivue==2.4.2"]
+NIBABEL_REQUIRE = ["nibabel>=5.3.2", "ipyniivue==3.0.0rc5"]
 
 ICEBERG_REQUIRE = ["pyiceberg>=0.7.0"]
 
