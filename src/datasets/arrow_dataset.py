@@ -950,6 +950,8 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         if info is None:
             info = DatasetInfo()
         info.features = features
+        if features is not None:
+            df = cls._encode_json_columns_pandas(df, features)
         table = InMemoryTable.from_pandas(
             df=df,
             preserve_index=preserve_index,
@@ -5623,6 +5625,27 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         for json_field_path in get_json_field_paths_from_feature(self.features):
             col, *json_field_subpath = json_field_path
             df[col] = df[col].apply(partial(json_decode_field, json_field_path=json_field_subpath))
+        return df
+
+    @staticmethod
+    def _encode_json_columns_pandas(df: "pd.DataFrame", features: Features) -> "pd.DataFrame":
+        """Encode `Json` feature columns of a pandas `DataFrame` to JSON strings before Arrow
+        conversion so Arrow does not infer a struct schema that fills missing keys with null or
+        fails on mixed value types."""
+        from functools import partial
+
+        from .utils.json import get_json_field_paths_from_feature, json_encode_field
+
+        json_field_paths = get_json_field_paths_from_feature(features)
+        if not json_field_paths:
+            return df
+        df = df.copy(deep=False)
+        for json_field_path in json_field_paths:
+            col, *json_field_subpath = json_field_path
+            if col in df.columns:
+                if not json_field_subpath and isinstance(df[col].dtype, pd.CategoricalDtype):
+                    continue
+                df[col] = df[col].apply(partial(json_encode_field, json_field_path=json_field_subpath))
         return df
 
     def to_pandas(
