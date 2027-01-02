@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import pandas as pd
@@ -30,6 +30,8 @@ def json_encode_field(example: Any, json_field_path: list[str], keep_json_string
         if example is None:
             return None
         elif field == 0:
+            if isinstance(example, (str, bytes, bytearray, Mapping)):
+                raise TypeError(f"Expected a list-like value, got {type(example).__name__}")
             return [json_encode_field(x, json_field_path, keep_json_strings) for x in example]
         else:
             return {**example, field: json_encode_field(example.get(field), json_field_path, keep_json_strings)}

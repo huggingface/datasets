@@ -9,7 +9,7 @@ import pyarrow as pa
 from .. import config
 from ..download.download_config import DownloadConfig
 from ..table import array_cast
-from ..utils.file_utils import is_local_path, is_remote_url, xopen
+from ..utils.file_utils import is_local_path, is_remote_url, with_caching, xopen
 from ..utils.py_utils import string_to_dict
 
 
@@ -88,7 +88,9 @@ class Mesh:
                 f"A mesh sample should have one of 'path' or 'bytes' but they are missing or None in {value}."
             )
 
-    def decode_example(self, value: dict, token_per_repo_id=None) -> Union["trimesh.Trimesh", "trimesh.Scene"]:
+    def decode_example(
+        self, value: dict, token_per_repo_id=None, caching=None
+    ) -> Union["trimesh.Trimesh", "trimesh.Scene"]:
         """Decode example mesh file.
 
         Args:
@@ -101,6 +103,11 @@ class Mesh:
                 To access and decode
                 mesh files from private repositories on the Hub, you can pass
                 a dictionary repo_id (`str`) -> token (`bool` or `str`).
+            caching (`str`, *optional*):
+                Remote mesh files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a file read by several examples is downloaded only once. Local paths are
+                read directly.
 
         Returns:
             `trimesh.Trimesh` or `trimesh.Scene`
@@ -135,7 +142,7 @@ class Mesh:
             source_url_fields = string_to_dict(source_url, pattern)
             token = token_per_repo_id.get(source_url_fields["repo_id"]) if source_url_fields is not None else None
             download_config = DownloadConfig(token=token)
-            with xopen(path, "rb", download_config=download_config) as f:
+            with xopen(with_caching(path, caching), "rb", download_config=download_config) as f:
                 bytes_ = f.read()
 
         file_type = _infer_mesh_file_type(path)

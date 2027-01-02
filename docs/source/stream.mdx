@@ -478,6 +478,42 @@ This can be useful in scenarios where your downstream processing requires all ba
 batched_dataset = dataset.batch(batch_size=32, drop_last_batch=True)
 ```
 
+## Decode audio, image and video
+
+Streaming datasets with audio, image, video or other media columns decode the media files while you iterate on the dataset. Decoding is enabled by default: the file of each example is read from its remote location and decoded when you reach it during iteration. Use [`IterableDataset.decode`] to change how the decoding is done.
+
+Remote datasets are usually faster to decode with several threads:
+
+```py
+>>> dataset = dataset.decode(num_threads=32)  # up to 20 times faster on remote datasets!
+```
+
+When many examples point to the same remote file (e.g. a dataset with one row per timestamp of a few long videos, each row decoding the frame at its own timestamp), every example re-reads the parts of the file it needs, and the same blocks can be downloaded again and again. Read the files through a shared block cache to download each block only once:
+
+```py
+>>> dataset = dataset.decode(caching="sharedblockcache")
+```
+
+With `caching="sharedblockcache"`, the media files are read through a thread-safe block cache that is shared by all the decoding threads and all the examples of the process: the blocks downloaded while decoding the first examples are reused by the following ones instead of being downloaded again. You can combine it with multithreading:
+
+```py
+>>> dataset = dataset.decode(num_threads=32, caching="sharedblockcache")
+```
+
+For example, decoding rows that each read the frame at their own timestamp of a long video can then be several times faster, since the blocks the media decoder asks for (e.g. with range requests) are fetched only once and served from memory to the later examples.
+
+Local files are always read directly, without going through the cache.
+
+If you would like to access the path/bytes of the media files instead of decoded objects, you can disable decoding:
+
+```py
+>>> dataset = dataset.decode(False)
+```
+
+See the guides for [audio](./audio_load#audio-decoding), [image](./image_load#image-decoding), [video](./video_load#video-decoding) and [documents](./document_load#pdf-decoding) for more details.
+
+Note: [`IterableDataset.decode`] is only available for streaming datasets at the moment.
+
 ## Stream in a training loop
 
 [`IterableDataset`] can be integrated into a training loop. First, shuffle the dataset:
