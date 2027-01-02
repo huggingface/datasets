@@ -12,7 +12,7 @@ import pyarrow as pa
 from .. import config
 from ..download.download_config import DownloadConfig
 from ..table import array_cast
-from ..utils.file_utils import is_local_path, is_remote_url, with_caching, xopen
+from ..utils.file_utils import is_local_path, with_caching, xbasename, xopen
 from ..utils.py_utils import first_non_null_value, no_op_if_value_is_null, string_to_dict
 
 
@@ -307,6 +307,11 @@ class Image:
         if token_per_repo_id is None:
             token_per_repo_id = {}
 
+        def should_embed(path):
+            # A zip:// member can belong to a local archive or a remote one.
+            source = path.split("::")[-1] if path.startswith("zip://") else path
+            return local_files if is_local_path(source) else remote_files
+
         @no_op_if_value_is_null
         def path_to_bytes(path):
             source_url = path.split("::")[-1]
@@ -323,8 +328,7 @@ class Image:
             [
                 (
                     path_to_bytes(x["path"])
-                    if x["bytes"] is None
-                    and ((local_files and is_local_path(x["path"])) or (remote_files and is_remote_url(x["path"])))
+                    if x["bytes"] is None and x["path"] is not None and should_embed(x["path"])
                     else x["bytes"]
                 )
                 if x is not None
@@ -335,13 +339,7 @@ class Image:
         )
         path_array = pa.array(
             [
-                (
-                    os.path.basename(path)
-                    if (local_files and is_local_path(path)) or (remote_files and is_remote_url(path))
-                    else path
-                )
-                if path is not None
-                else None
+                xbasename(path) if path is not None and should_embed(path) else path
                 for path in storage.field("path").to_pylist()
             ],
             type=pa.string(),
