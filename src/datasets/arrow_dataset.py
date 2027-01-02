@@ -1765,14 +1765,19 @@ class Dataset(DatasetInfoMixin, IndexableMixin, TensorflowDatasetMixin):
         Example:
 
         ```py
-        >>> # Fetch a database table
-        >>> ds = Dataset.from_sql("test_data", "postgres:///db_name")
-        >>> # Execute a SQL query on the table
-        >>> ds = Dataset.from_sql("SELECT sentence FROM test_data", "postgres:///db_name")
-        >>> # Use a Selectable object to specify the query
+        >>> from tempfile import TemporaryDirectory
+        >>> from datasets import Dataset
         >>> from sqlalchemy import select, text
-        >>> stmt = select([text("sentence")]).select_from(text("test_data"))
-        >>> ds = Dataset.from_sql(stmt, "postgres:///db_name")
+        >>> with TemporaryDirectory() as tmp:
+        ...     uri = f"sqlite:///{tmp}/example.db"
+        ...     _ = Dataset.from_dict({"sentence": ["hello", "world"]}).to_sql("test_data", uri, index=False)
+        ...     # Read the same data using a table name, a SQL query, or a SQLAlchemy Selectable.
+        ...     table = Dataset.from_sql("test_data", uri)
+        ...     query = Dataset.from_sql("SELECT sentence FROM test_data", uri)
+        ...     stmt = select(text("sentence")).select_from(text("test_data"))
+        ...     selection = Dataset.from_sql(stmt, uri)
+        >>> table[:] == query[:] == selection[:]
+        True
         ```
 
         > [!TIP]
