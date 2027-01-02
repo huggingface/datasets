@@ -12,6 +12,7 @@ import tempfile
 import time
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +25,7 @@ import pyarrow.parquet as pq
 import pytest
 from absl.testing import parameterized
 from fsspec.core import strip_protocol
+from fsspec.implementations.memory import MemoryFileSystem
 from packaging import version
 
 import datasets.arrow_dataset
@@ -4976,6 +4978,17 @@ def test_dataset_save_to_disk_batch_size_with_null_column(tmp_path):
     assert max(len(batch) for batch in loaded_ds.data.to_batches()) == 1000
 
 
+def test_dataset_to_parquet_batch_size_with_null_column(tmp_path):
+    batch_size = datasets.config.DEFAULT_MAX_BATCH_SIZE
+    ds = Dataset.from_dict({"a": [None] * (batch_size + 1)})
+    parquet_path = tmp_path / "data.parquet"
+    ds.to_parquet(parquet_path)
+    with pq.ParquetFile(parquet_path) as parquet_file:
+        assert parquet_file.num_row_groups == 2
+        assert parquet_file.metadata.row_group(0).num_rows == batch_size
+        assert parquet_file.read() == ds.data.table
+
+
 def test_dataset_to_iterable_dataset(dataset: Dataset):
     iterable_dataset = dataset.to_iterable_dataset()
     assert isinstance(iterable_dataset, IterableDataset)
@@ -5665,3 +5678,19 @@ def test_dataset_push_to_hub_with_threads_embeds_image_and_audio_files(recorded_
         image_file, audio_file = image_files[i % len(image_files)], audio_files[i % len(audio_files)]
         assert row["image"] == {"bytes": image_file.read_bytes(), "path": image_file.name}
         assert row["audio"] == {"bytes": audio_file.read_bytes(), "path": audio_file.name}
+
+
+def test_dataset_push_to_hub_batch_size_with_null_column(offline_parquet_uploads):
+    ds = Dataset.from_dict({"a": [None] * 5})
+    repo_id = "user/dataset"
+    fs = MemoryFileSystem(skip_instance_cache=True)
+    with (
+        patch("datasets.arrow_dataset.HfApi.repo_info", return_value=SimpleNamespace(id=repo_id, sha="dummy-sha")),
+        patch("datasets.arrow_dataset.HfApi.create_commit"),
+        patch("datasets.arrow_dataset.HfFileSystem", return_value=fs),
+    ):
+        ds.push_to_hub(repo_id, num_shards=1)
+
+    with pq.ParquetFile(offline_parquet_uploads / "train-00000-of-00001.parquet") as parquet_file:
+        assert parquet_file.num_row_groups == 1
+        assert parquet_file.read() == ds.data.table
