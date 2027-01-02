@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from datasets import Dataset, Features, Pdf
+from datasets import Column, Dataset, Features, Pdf
 
 from ..utils import require_pdfplumber
 
@@ -86,7 +86,7 @@ def test_dataset_with_pdf_feature(shared_datadir):
     assert isinstance(batch["pdf"], list) and all(isinstance(item, pdfplumber.pdf.PDF) for item in batch["pdf"])
     column = dset["pdf"]
     assert len(column) == 1
-    assert isinstance(column, list) and all(isinstance(item, pdfplumber.pdf.PDF) for item in column)
+    assert isinstance(column, Column) and all(isinstance(item, pdfplumber.pdf.PDF) for item in column)
 
     # from bytes
     with open(pdf_path, "rb") as f:
@@ -95,3 +95,7 @@ def test_dataset_with_pdf_feature(shared_datadir):
     item = dset[0]
     assert item.keys() == {"pdf"}
     assert isinstance(item["pdf"], pdfplumber.pdf.PDF)
+    with item["pdf"] as pdf:
+        assert not pdf.stream.closed
+        assert pdf.pages
+    assert pdf.stream.closed
