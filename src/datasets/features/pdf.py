@@ -168,8 +168,8 @@ class Pdf:
                     f = xopen(with_caching(path, caching), "rb", download_config=download_config)
                     return pdfplumber.open(f)
         else:
-            with pdfplumber.open(BytesIO(bytes_)) as p:
-                pdf = p
+            # The decoder owns this buffer, so let the returned PDF close it.
+            pdf = pdfplumber.PDF(BytesIO(bytes_), stream_is_external=False)
 
         return pdf
 
