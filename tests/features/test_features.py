@@ -384,6 +384,13 @@ def test_classlabel_cast_storage():
     result = classlabel.cast_storage(arr)
     assert result.type == pa.int64()
     assert result.to_pylist() == [0, 1]
+    # from the other Arrow string types: pandas 3 produces large_string for plain string
+    # columns, and neither LargeStringArray nor StringViewArray subclasses StringArray
+    for string_type in (pa.large_string(), pa.string_view()):
+        arr = pa.array(["negative", "positive", None], type=string_type)
+        result = classlabel.cast_storage(arr)
+        assert result.type == pa.int64()
+        assert result.to_pylist() == [0, 1, None]
     arr = pa.array(["__label_that_doesnt_exist__"])
     with pytest.raises(ValueError):
         classlabel.cast_storage(arr)
@@ -457,6 +464,30 @@ def test_decode_nested_example_with_list_types(schema, monkeypatch):
     _ = decode_nested_example(schema, [audio_example])
     assert mock_decode_example.called
     assert mock_decode_example.call_args.args[0] == audio_example
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [LargeList(Audio()), List(Audio())],
+)
+def test_decode_nested_example_with_list_types_passes_caching(schema, monkeypatch):
+    mock_decode_example = MagicMock()
+    monkeypatch.setattr(Audio, "decode_example", mock_decode_example)
+    audio_example = {"path": "dummy_audio_path"}
+    _ = decode_nested_example(schema, [audio_example], caching="sharedblockcache")
+    assert mock_decode_example.call_args.kwargs["caching"] == "sharedblockcache"
+
+
+def test_features_decode_example_passes_caching(monkeypatch):
+    mock_decode_example = MagicMock()
+    monkeypatch.setattr(Audio, "decode_example", mock_decode_example)
+    features = Features({"a": Audio()})
+    features.decode_example({"a": {"path": "dummy_audio_path"}}, caching="sharedblockcache")
+    assert mock_decode_example.call_args.kwargs["caching"] == "sharedblockcache"
+    # `caching` is only passed when it is set, so features that do not support it keep working
+    mock_decode_example.reset_mock()
+    features.decode_example({"a": {"path": "dummy_audio_path"}})
+    assert "caching" not in mock_decode_example.call_args.kwargs
 
 
 @pytest.mark.parametrize(

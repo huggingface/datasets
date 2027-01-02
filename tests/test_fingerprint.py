@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from multiprocess import Pool
+from multiprocess.reduction import ForkingPickler
 
 import datasets
 from datasets import config
@@ -588,3 +589,12 @@ def test_dependency_on_dill():
     # AttributeError: module 'dill._dill' has no attribute 'stack'
     hasher = Hasher()
     hasher.update(lambda x: x)
+
+
+def test_forking_pickler_dumps_nested_function():
+    # multiprocess sends Dataset.map functions to workers with ForkingPickler.
+    # Nested functions are pickled by value, including their code objects.
+    def identity(x):
+        return x
+
+    assert ForkingPickler.loads(ForkingPickler.dumps(identity))(3) == 3

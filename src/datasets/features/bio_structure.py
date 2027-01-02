@@ -8,7 +8,7 @@ import pyarrow as pa
 
 from .. import config
 from ..download.download_config import DownloadConfig
-from ..utils.file_utils import is_local_path, xopen
+from ..utils.file_utils import is_local_path, with_caching, xopen
 from .bio_sequence import _cast_to_bytes_path_struct, _embed_bytes_path_struct, _resolve_token
 
 
@@ -135,7 +135,7 @@ class BioStructure:
                 f"A structure sample should have one of 'path' or 'bytes' but they are missing or None in {value}."
             )
 
-    def decode_example(self, value: dict, token_per_repo_id=None) -> "Structure":
+    def decode_example(self, value: dict, token_per_repo_id=None, caching=None) -> "Structure":
         """Decode example structure file into a biopython structure.
 
         Args:
@@ -150,6 +150,12 @@ class BioStructure:
                 To access and decode files from private repositories on
                 the Hub, you can pass a dictionary
                 repo_id (`str`) -> token (`bool` or `str`).
+
+            caching (`str`, *optional*):
+                Remote files are read through the caching filesystem of this fsspec protocol, e.g.
+                `"sharedblockcache"` opens files as `sharedblockcache::hf://...`. The cache is shared by all the
+                examples and threads, so a file read by several examples is downloaded only once. Local paths are
+                read directly.
 
         Returns:
             `Bio.PDB.Structure.Structure`
@@ -173,7 +179,7 @@ class BioStructure:
                 with open(path, encoding="utf-8") as f:
                     return self._parse(f, structure_id)
             download_config = DownloadConfig(token=_resolve_token(path, token_per_repo_id))
-            with xopen(path, "r", encoding="utf-8", download_config=download_config) as f:
+            with xopen(with_caching(path, caching), "r", encoding="utf-8", download_config=download_config) as f:
                 return self._parse(f, structure_id)
         else:
             with StringIO(bytes_.decode("utf-8"), newline=None) as f:
