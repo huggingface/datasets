@@ -676,6 +676,15 @@ def test_dataset_with_image_feature_map_undecoded(shared_datadir):
 
 
 @require_pil
+def test_image_save_to_disk_from_local_zip(zip_image_path, image_file, tmp_path):
+    path = f"zip://{os.path.basename(image_file)}::{zip_image_path.as_posix()}"
+    dataset = Dataset.from_dict({"image": [path]}, features=Features({"image": Image(decode=False)}))
+    dataset.save_to_disk(tmp_path / "saved")
+    saved = Dataset.load_from_disk(tmp_path / "saved", keep_in_memory=True)
+    assert saved[0]["image"] == {"bytes": Path(image_file).read_bytes(), "path": os.path.basename(image_file)}
+
+
+@require_pil
 def test_image_embed_storage(shared_datadir):
     image_path = str(shared_datadir / "test_image_rgb.jpg")
     example = {"bytes": None, "path": image_path}
