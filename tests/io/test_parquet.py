@@ -1,5 +1,6 @@
 import json
 import unittest.mock
+from io import BytesIO, UnsupportedOperation
 
 import fsspec
 import pyarrow.parquet as pq
@@ -201,10 +202,22 @@ def test_parquet_datasetdict_reader_split(split, parquet_path, tmp_path):
 
 def test_parquet_write(dataset, tmp_path):
     writer = ParquetDatasetWriter(dataset, tmp_path / "foo.parquet")
-    assert writer.write() > 0
+    assert writer.write() == (tmp_path / "foo.parquet").stat().st_size
     pf = pq.ParquetFile(tmp_path / "foo.parquet")
     output_table = pf.read()
     assert dataset.data.table == output_table
+
+
+@pytest.mark.parametrize("num_rows", [0, 120])
+def test_to_parquet_bytes_written(num_rows):
+    class NonSeekableBuffer(BytesIO):
+        def tell(self):
+            raise UnsupportedOperation("tell")
+
+    output = NonSeekableBuffer()
+    dataset = Dataset.from_dict({"title": ["news"] * num_rows})
+    written = dataset.to_parquet(output, batch_size=30)
+    assert written == len(output.getvalue())
 
 
 def test_parquet_write_uses_content_defined_chunking(dataset, tmp_path):
